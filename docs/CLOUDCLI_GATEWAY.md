@@ -78,11 +78,17 @@ Desktop 断线后，网关会继续接收这一轮的结果。重新连接时，
 
 ### 开启 Desktop 的交互和附件
 
+已启用的 Safe Code 公网网关可以在桌面客户端的「网关设置」选择「授权 CloudCLI 网页账号」。填入在 CloudCLI 网页上可正常登录的账号，等网关空闲后保存。Safe Code 会验证登录、启用公网直连所需的桌面工具审批并重启网关；不必重建已签发的 Safe Code API Key。网关设置会显示服务是否已加载网页授权配置。
+
+只用 CloudCLI API Key 授权的网关仍可处理普通文本，但不能使用截图、附件或计划模式。「开发者模式」是单独的 Key 设置，用于同步 CloudCLI 网页历史，不是传图开关。它只在已加载网页授权的网关上、通过直连 VPS 的网关管理编辑 Key 时显示。
+
 在 VPS 网关使用的 Python 环境安装 `websocket-client`。Debian 和 Ubuntu 使用系统包 `python3-websocket`。已部署的网关可以用同一个工作账户执行以下命令开启原生选择框、计划确认、附件和停止生成。
 
 ```sh
 /usr/bin/python3 /opt/safe-code/desktop-api/configure_cloudcli.py --desktop-questions
 ```
+
+若网关直接监听公网地址，使用 `--desktop-questions --desktop-tool-approvals`，避免生成网关无法启动的配置。脚本成功后，待请求结束再重启 `safe-code-desktop-api.service`；无需重启 CloudCLI。
 
 按提示输入已有的 **CloudCLI 网页账户**。SafeCode 通过本机 CloudCLI 登录接口换取短期会话令牌，登录资料保存在 VPS 工作账户权限为 `0600` 的网关配置中。Desktop 用户照常使用原有 SafeCode API Key。重新加载网关后，用户可以在 Desktop 直接完成选择和计划审批。待答请求最多保留五分钟。计划正文缺失或超过完整呈现上限时，可到 CloudCLI 查看并处理对应请求。用 `--no-desktop-questions` 清除此配置。
 

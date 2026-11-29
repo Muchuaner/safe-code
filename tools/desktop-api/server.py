@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 from claude_usage import read_subscription
 from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, load_cloudcli_config, binding_directory
-from desktop_gateway import DESKTOP_STOP_PATH, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE
+from desktop_gateway import DESKTOP_STOP_PATH, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
                            paired_device, pairing_lock, read_json, device_service_problem)
 from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, read_admin_line, send_admin
@@ -38,7 +38,7 @@ from prompt_review import PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 61
+GATEWAY_REVISION = 62
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -612,10 +612,7 @@ class PublicServer(ThreadingHTTPServer):
 
     def __init__(self, root, config):
         cloudcli = load_cloudcli_config()
-        questions = cloudcli.get('desktopQuestions') if cloudcli else None
-        if cloudcli and not ipaddress.ip_address(config['bind']).is_loopback and (
-                cloudcli.get('hostControl') or
-                questions and ('tokenFile' in questions or not cloudcli.get('desktopToolApprovals'))):
+        if cloudcli and not ipaddress.ip_address(config['bind']).is_loopback and cloudcli_requires_loopback(cloudcli):
             raise ValueError('Direct CloudCLI gateways cannot use a shared workstation or disable configured Desktop tool approvals.')
         self.root, self.config = root, {**config, 'cloudcli': cloudcli}
         self.review_prompt = PromptReviewer(root, cloudcli)
@@ -866,7 +863,8 @@ class PublicServer(ThreadingHTTPServer):
         operation = request.get('action')
         if operation == 'public_status':
             status = {'enabled': self.public_enabled, 'backend': 'cloudcli' if self.config['cloudcli'] else 'unconfigured',
-                      'gatewayRevision': GATEWAY_REVISION}
+                      'gatewayRevision': GATEWAY_REVISION,
+                      'cloudcliWebAccountConfigured': bool((self.config['cloudcli'] or {}).get('desktopQuestions'))}
             if status['enabled'] and request.get('runtime') is True:
                 active, waiters, concurrency = self.queue.snapshot()
                 status.update(active=sum(active.values()), waiting=sum(waiters.values()),
@@ -879,7 +877,7 @@ class PublicServer(ThreadingHTTPServer):
             if self.config['cloudcli'] is None:
                 raise ValueError(CLOUDCLI_REQUIRED)
             (self.root/PUBLIC_ENABLED).touch(mode=0o600, exist_ok=True)
-            return {'enabled': self.public_enabled, 'backend': 'cloudcli', 'gatewayRevision': GATEWAY_REVISION}
+            return self.manage({'action': 'public_status'})
         if not self.public_enabled:
             raise ValueError(PUBLIC_DISABLED_MESSAGE)
         if operation in DIRECTORY or 'gateway_target' in request:

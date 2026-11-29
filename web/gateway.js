@@ -684,6 +684,13 @@ function showEditor(key) {
   projectSettings.open = false;
   projectSettings.hidden = Boolean(gatewayTarget) || snapshot.project_bindings_supported !== true;
   desktopPolicy.hidden = Boolean(gatewayTarget) || snapshot.desktop_policy_supported !== true;
+  const desktopPolicyHint = byId('desktop-policy-hint');
+  desktopPolicyHint.hidden = !desktopPolicy.hidden;
+  desktopPolicyHint.textContent = gatewayTarget
+    ? '开发者模式只能在直连此 VPS 的网关管理中设置。'
+    : snapshot.desktop_policy_supported === false
+      ? '开发者模式需要 CloudCLI 网页账号。请在「网关设置」授权后重新打开密钥编辑。'
+      : '当前网关未报告开发者模式支持。请在「网关设置」检查更新和 CloudCLI 网页授权。';
   developerMode.checked = key?.developer_mode === true;
   rawMessages.checked = developerMode.checked && key?.raw_messages === true;
   developerMode.onchange();

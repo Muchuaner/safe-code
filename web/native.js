@@ -152,6 +152,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     let publicGatewayCreatedAccount;
     let publicGatewayEnabled=false,publicGatewayLoading=false,publicGatewayReachable=false,publicGatewayMissing=false;
     let publicGatewayUpgrade=false,publicGatewayNeedsCloudKey=false,publicGatewayNeedsCloudLogin=false;
+    let publicGatewayWebAccountConfigured;
     const minimumGatewayRevision=23;
     let bundledGatewayRevision=minimumGatewayRevision, publicGatewayLegacy=false;
     let publicGatewayTask,publicGatewayTimer;
@@ -293,6 +294,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       stopConnectionMonitors();
       publicGatewayEnabled=false;publicGatewayReachable=false;publicGatewayLoading=false;publicGatewayMissing=false;
       publicGatewayUpgrade=false;publicGatewayNeedsCloudKey=false;publicGatewayNeedsCloudLogin=false;
+      publicGatewayWebAccountConfigured=undefined;
       bundledGatewayRevision=minimumGatewayRevision;publicGatewayLegacy=false;
       publicGatewayOperation=publicGatewayStatusError='';
       publicGatewayError=undefined;
@@ -872,11 +874,21 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       updateButton.hidden=!updateAvailable;
       updateButton.type=updateAvailable?'submit':'button';
       updateButton.disabled=unavailable||!updateAvailable;
+      updateButton.textContent=publicGatewayNeedsCloudLogin?'保存授权并更新':'更新网关';
       $('#public-gateway-runtime').disabled=!ready;
       $('#safe-code-api-enable').disabled=unavailable||checking||(publicGatewayEnabled&&!publicGatewayNeedsCloudKey)||updateAvailable;
       $('#safe-code-api-enable').textContent=publicGatewayNeedsCloudKey&&publicGatewayEnabled?'重新授权':publicGatewayEnabled?'已启用':'启用';
       $('#safe-code-api-manage').disabled=unavailable||!publicGatewayEnabled||publicGatewayLegacy;
       $('#safe-code-api-repair').disabled=unavailable;
+      const canAuthorize=ready&&publicGatewayReachable&&publicGatewayEnabled&&!publicGatewayLegacy;
+      const webStatus=$('#safe-code-cloudcli-web-status'), authorize=$('#safe-code-cloudcli-authorize');
+      webStatus.hidden=!canAuthorize||publicGatewayWebAccountConfigured===undefined;
+      webStatus.textContent=publicGatewayWebAccountConfigured
+        ?'运行中的网关已加载 CloudCLI 网页账号配置。'
+        :'网关尚未配置 CloudCLI 网页账号。图片、附件和计划模式需要此授权。';
+      authorize.hidden=!canAuthorize||publicGatewayNeedsCloudKey;
+      authorize.disabled=unavailable;
+      authorize.textContent=publicGatewayWebAccountConfigured?'重新授权 CloudCLI 网页账号':'授权 CloudCLI 网页账号';
       $('#safe-code-cloudcli-config').hidden=!publicGatewayNeedsCloudKey;
       for(const field of $('#safe-code-cloudcli-config').querySelectorAll('input,select'))field.disabled=!!publicGatewayOperation;
       $('#safe-code-cloudcli-auth-mode').disabled=!!publicGatewayOperation||publicGatewayNeedsCloudLogin;
@@ -898,7 +910,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(!publicGatewayReachable&&publicGatewayStatusError)return publicGatewayStatusError+
         (publicGatewayEnabled?' 点击「管理网关」重试，也可以关闭窗口后检查 SSH 连接。':' 检查 SSH 连接后，点击「启用」重试。');
       if(publicGatewayNeedsCloudKey)return publicGatewayNeedsCloudLogin
-        ?'请用当前的 CloudCLI 网页账号重新授权，以恢复桌面工具审批。'
+        ?'请使用 CloudCLI 网页账号授权，以支持图片、附件、计划模式和桌面工具审批。'
         :'请使用已有的 CloudCLI 网页账号授权，或填入 CloudCLI API Key。';
       if(publicGatewayUpgrade)return '当前客户端包含新版网关。点击「更新网关」更新 VPS，保留已有 API Key。';
       if(publicGatewayEnabled)return '点击「管理网关」创建 API Key，再回到主界面粘贴。';
@@ -924,6 +936,8 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         publicGatewayLegacy=!publicGatewayMissing&&(status.backend!=='cloudcli'||(status.gatewayRevision??0)<minimumGatewayRevision);
         publicGatewayUpgrade=!publicGatewayMissing&&(publicGatewayLegacy||(status.gatewayRevision??0)<bundledGatewayRevision);
         publicGatewayEnabled=status.enabled===true;
+        publicGatewayWebAccountConfigured=typeof status.cloudcliWebAccountConfigured==='boolean'
+          ?status.cloudcliWebAccountConfigured:undefined;
         if(!publicGatewayUpgrade&&(publicGatewayError?.action==='update'||(publicGatewayEnabled&&publicGatewayError?.action==='enable')))publicGatewayError=undefined;
       }
       publicGatewayReachable=reachable;
@@ -1025,6 +1039,13 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(publicGatewayNeedsCloudLogin)cloudAuthMode.value='login';
       renderCloudAuthorization();
     }
+    $('#safe-code-cloudcli-authorize').onclick=()=>{
+      publicGatewayError=undefined;
+      clearCloudAuthorization();
+      requireCloudAuthorization({cloudcliLoginRequired:true});
+      renderDesktopAccess();
+      cloudUsername.focus();
+    };
     publicGatewayDialog.addEventListener('close',()=>{
       if(!publicGatewayDialog.open)clearCloudAuthorization();
     });

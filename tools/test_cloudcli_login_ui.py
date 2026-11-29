@@ -33,6 +33,8 @@ with sync_playwright() as playwright:
         page.add_init_script(f'window.__safeCodePlatform={json.dumps(platform)};' + '''
           window.__safeCodeDesktop=true;window.__safeCodeAcceptance=true;
           window.__safeCodeConnectionAcceptance=true;window.lookupCount=0;
+          window.gatewayStatus={enabled:true,backend:'cloudcli',gatewayRevision:61,bundledGatewayRevision:62,
+            cloudcliWebAccountConfigured:false};
           window.chrome={webview:{postMessage(m){
             let result=null;
             if(m.op==='services.preferences')result={enabled:false,diagnosticsEnabled:false,confirmed:true};
@@ -42,6 +44,12 @@ with sync_playwright() as playwright:
               result=m.op==='connect'?{server}:server;
             }
             if(m.op==='cloud.login'){window.lookupCount++;window.lookup=m;return;}
+            if(m.op==='safeCodeApi.publicStatus')result=window.gatewayStatus;
+            if(m.op==='safeCodeApi.install'){
+              window.gatewayInstall=m.args;
+              window.gatewayStatus={...window.gatewayStatus,gatewayRevision:62,cloudcliWebAccountConfigured:true};
+              result=window.gatewayStatus;
+            }
             queueMicrotask(()=>window.safeCodeNativeResponse({id:m.id,result}));
           }}};
           window.replyLogin=result=>window.safeCodeNativeResponse({id:window.lookup.id,result});
@@ -80,6 +88,36 @@ with sync_playwright() as playwright:
             expect(body).to_be_empty()
             expect(query).to_be_enabled()
 
+        page.locator('#claude-desktop-manage').click()
+        web_status = page.locator('#safe-code-cloudcli-web-status')
+        authorize = page.locator('#safe-code-cloudcli-authorize')
+        expect(web_status).to_contain_text('图片、附件和计划模式')
+        expect(authorize).to_have_text('授权 CloudCLI 网页账号')
+        authorize.click()
+        mode = page.locator('#safe-code-cloudcli-auth-mode')
+        expect(mode).to_have_value('login')
+        expect(mode).to_be_disabled()
+        page.locator('#safe-code-cloudcli-username').fill(account['username'])
+        password = page.locator('#safe-code-cloudcli-password')
+        password.fill(account['password'])
+        update = page.locator('#safe-code-api-update')
+        expect(update).to_have_text('保存授权并更新')
+        update.click()
+        expect(web_status).to_contain_text('运行中的网关已加载')
+        expect(password).to_have_value('')
+        expect(authorize).to_have_text('重新授权 CloudCLI 网页账号')
+        assert page.evaluate('window.gatewayInstall') == {'accepted':True, 'cloudcli':{'login':{
+            'username':account['username'], 'password':account['password']}}}
+
+        authorize.click()
+        page.locator('#safe-code-cloudcli-username').fill(account['username'])
+        password.fill(account['password'])
+        enable = page.locator('#safe-code-api-enable')
+        expect(enable).to_have_text('重新授权')
+        enable.click()
+        expect(authorize).to_be_visible()
+        page.locator('#claude-desktop-close').click()
+
         query.click()
         page.locator('#disconnect-server').click()
         expect(page.locator('#login-screen')).to_be_visible()
@@ -89,6 +127,29 @@ with sync_playwright() as playwright:
         assert page.evaluate('window.lookupCount') == 4
         assert not errors, errors
         page.close()
+
+    page = browser.new_page()
+    page.route('**/*', serve)
+    page.add_init_script('''
+      window.chrome={webview:{postMessage({id,args}){
+        const result=args.action==='list'?{keys:[],key_policy_supported:true,
+          desktop_policy_supported:location.search.includes('authorized')}:{};
+        queueMicrotask(()=>window.safeCodeNativeResponse({id,result}));
+      }}};
+    ''')
+    for suffix, hint in (('', '需要 CloudCLI 网页账号'),
+                         ('?authorized#gateway='+'a'*32, '只能在直连此 VPS'),
+                         ('?authorized', None)):
+        page.goto(origin+'web/gateway.html'+suffix)
+        page.locator('#create-key').click()
+        developer_mode = page.locator('#developer-mode')
+        desktop_hint = page.locator('#desktop-policy-hint')
+        if hint:
+            expect(developer_mode).to_be_hidden()
+            expect(desktop_hint).to_contain_text(hint)
+        else:
+            expect(developer_mode).to_be_visible()
+            expect(desktop_hint).to_be_hidden()
     browser.close()
 
 print('CLOUDCLI_LOGIN_DUAL_PLATFORM_LAYOUT_VERIFICATION_AND_STALE_RESPONSE_OK')

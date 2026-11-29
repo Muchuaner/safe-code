@@ -147,6 +147,8 @@
     <div class="claude-desktop-content">
       <p class="config-description">为 Claude Desktop 签发 Safe Code API Key。请妥善保管密钥，持有者可以通过网关使用 VPS 上的 CloudCLI。</p>
       <p id="safe-code-api-progress" class="config-description" role="status"></p>
+      <p id="safe-code-cloudcli-web-status" class="config-description" hidden></p>
+      <button type="button" class="deploy-button" id="safe-code-cloudcli-authorize" hidden>授权 CloudCLI 网页账号</button>
       <div id="safe-code-cloudcli-config" hidden>
         <label for="safe-code-cloudcli-auth-mode">CloudCLI 授权方式
           <select id="safe-code-cloudcli-auth-mode">
@@ -157,7 +159,7 @@
         <div id="safe-code-cloudcli-login-fields">
           <label for="safe-code-cloudcli-username">CloudCLI 用户名<input id="safe-code-cloudcli-username" maxlength="512" autocomplete="off" spellcheck="false"></label>
           <label for="safe-code-cloudcli-password">CloudCLI 密码<input id="safe-code-cloudcli-password" type="password" maxlength="512" autocomplete="off"></label>
-          <p class="config-description">SafeCode 会在服务器本机验证登录，自行为网关创建 Key。登录信息会保存在服务器的私有配置里，供桌面工具审批和查询密码使用。</p>
+          <p class="config-description">请使用能登录 CloudCLI 网页的账号。Safe Code 在服务器本机验证登录，并将凭据保存到服务器的私有配置。为已启用的网关授权时，会重启网关；已签发的 Safe Code API Key 继续有效。</p>
         </div>
         <div id="safe-code-cloudcli-key-fields" hidden>
           <p class="config-description">在 <a id="safe-code-open-cloudcli" href="#">CloudCLI 设置</a> 中创建 API Key，再粘贴到下方。</p>

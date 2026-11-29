@@ -414,6 +414,12 @@ def cloudcli_config(value):
             'extendedContextModels': extended_context, 'desktopToolApprovals': tool_approvals}
 
 
+def cloudcli_requires_loopback(config):
+    questions = config.get('desktopQuestions') or {}
+    return bool(config.get('hostControl') or questions and
+                ('tokenFile' in questions or not config.get('desktopToolApprovals')))
+
+
 def valid_mac_workspace(value):
     return (isinstance(value, str) and value.startswith('/') and len(value.encode()) <= 4096
             and all(part not in ('', '.', '..') for part in value[1:].split('/'))
@@ -4742,7 +4748,7 @@ class CloudCliBackend:
         approval_transport = self.config.get('desktopToolApprovals', False)
         tool_approvals = approval_transport and not unrestricted
         if chat_mode and not self.config.get('desktopQuestions'):
-            raise CloudCliError('此网关需要连接 CloudCLI 网页账户才能使用截图、附件或计划模式。请联系网关管理员，或改发普通文本。', 400)
+            raise CloudCliError('此网关尚未加载 CloudCLI 网页账户授权，无法使用截图、附件或计划模式。请管理员在 Safe Code「网关设置」授权 CloudCLI 网页账号，或改发普通文本。', 400)
         if not dispatch_task and not attachments:
             raise CloudCliError('CloudCLI requires text for the user task', 400)
         # Model checks can carry the current Desktop conversation ID. Reply

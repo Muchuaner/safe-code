@@ -601,7 +601,7 @@ if sys.stdin.buffer.read(1) == b'\r':
         app = self.root/'desktop-api'
         unit = self.root/'safe-code-desktop-api.service'
         cloud_unit = self.root/'safe-code-cloudcli.service'
-        entry = SimpleNamespace(pw_uid=1000, pw_name='fixture', pw_dir=str(self.root))
+        entry = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name='fixture', pw_dir=str(self.root))
         files = {name: base64.b64encode(b'fixture').decode() for name in agent.API_FILES}
         cloud_config = self.root/'.config/safe-code/cloudcli-gateway.json'
         cloud_config.parent.mkdir(parents=True)
@@ -645,6 +645,7 @@ if sys.stdin.buffer.read(1) == b'\r':
               patch.object(agent.pwd, 'getpwnam', return_value=entry),
               patch.object(agent, 'secure_root_directory'),
               patch.object(agent.os, 'access', return_value=True),
+              patch.object(agent.os, 'chown'),
               patch.object(agent.shutil, 'which', return_value='/usr/bin/node'),
               patch.object(agent, 'run', side_effect=run) as runner,
               patch.object(agent, 'safe_code_api_admin', return_value={'enabled': False, 'backend':'cloudcli'})):
@@ -1036,7 +1037,8 @@ if sys.stdin.buffer.read(1) == b'\r':
                     finally:
                         conn.close()
 
-                self.assertEqual(manage('public_status'), {'enabled': False, 'backend':'cloudcli', 'gatewayRevision':server.GATEWAY_REVISION})
+                self.assertEqual(manage('public_status'), {'enabled': False, 'backend':'cloudcli',
+                                 'gatewayRevision':server.GATEWAY_REVISION, 'cloudcliWebAccountConfigured':False})
                 for operation in ('list', 'settings', 'issue', 'enable_public'):
                     self.assertEqual(admin_request(operation), {'error': server.PUBLIC_DISABLED_MESSAGE})
                 self.assertEqual(admin_request('enable_public', accepted='true'), {'error': server.PUBLIC_DISABLED_MESSAGE})
@@ -1051,7 +1053,8 @@ if sys.stdin.buffer.read(1) == b'\r':
                 with self.assertRaisesRegex(ValueError, '启用公网'):
                     server.issue(self.root, 'https://fixture.example', self.root/'unissued.key')
                 self.assertFalse((self.root/'unissued.key').exists())
-                self.assertEqual(manage('enable_public', accepted=True), {'enabled': True, 'backend':'cloudcli', 'gatewayRevision':server.GATEWAY_REVISION})
+                self.assertEqual(manage('enable_public', accepted=True), {'enabled': True, 'backend':'cloudcli',
+                                 'gatewayRevision':server.GATEWAY_REVISION, 'cloudcliWebAccountConfigured':False})
                 runtime = manage('public_status', runtime=True)
                 self.assertEqual((runtime['enabled'], runtime['active'], runtime['waiting']), (True, 0, 0))
                 self.assertEqual(runtime['subscription'], {'state': 'unavailable', 'windows': {}})
@@ -1095,7 +1098,8 @@ if sys.stdin.buffer.read(1) == b'\r':
                     legacy = next(key for key in summary['keys'] if key['id'] == legacy_id)
                     self.assertEqual(legacy['active_count'], 2)
                 with server.PublicServer(self.root,{'bind':'127.0.0.1','port':0}) as reopened:
-                    self.assertEqual(reopened.manage({'action':'public_status'}), {'enabled':True, 'backend':'cloudcli', 'gatewayRevision':server.GATEWAY_REVISION})
+                    self.assertEqual(reopened.manage({'action':'public_status'}), {'enabled':True, 'backend':'cloudcli',
+                                     'gatewayRevision':server.GATEWAY_REVISION, 'cloudcliWebAccountConfigured':False})
                     self.assertEqual(reopened.manage({'action':'list'})['concurrency'], 2)
                 self.assertEqual(request('GET','/v1/cloudcli/models',legacy_key)[0],403)
                 self.assertEqual(request('GET','/v1/cloudcli/models',legacy_key,extra_headers=desktop_headers)[0],200)

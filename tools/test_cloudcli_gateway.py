@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -2102,6 +2103,45 @@ class CloudCLIGatewayTests(unittest.TestCase):
                                     'fixture.web.token', port=3456)
         self.assertEqual(login.call_count, 2)
 
+    def test_public_gateway_web_authorization_rolls_back_to_original_config(self):
+        supplied = {'username': 'manual-user', 'password': 'fixture-only'}
+        listener = self.working_state/'config.json'
+        listener.write_text(json.dumps({'bind':'0.0.0.0'}))
+        original = {**self.config, 'desktopQuestions': supplied}
+        self.config_path.write_text(json.dumps(original))
+        before = self.config_path.read_bytes()
+        backup = self.working_state/'previous.json'
+        with (patch.object(setup_cloudcli, 'cloudcli_needs_setup', return_value=False),
+              patch.object(setup_cloudcli, 'cloudcli_websocket'),
+              patch.object(setup_cloudcli, 'cloudcli_web_login', return_value='fixture.web.token'),
+              patch.object(setup_cloudcli, 'cloudcli_auth_request', return_value={'apiKey':{'apiKey':API_KEY}}),
+              patch.object(setup_cloudcli, 'verify_cloudcli_agent')):
+            result = setup_cloudcli.prepare_public_gateway(self.home, self.working_state, {'login':supplied}, backup)
+        self.assertTrue(gateway.load_cloudcli_config()['desktopToolApprovals'])
+        self.assertEqual(self.config_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        setup_cloudcli.rollback_public_gateway_config(self.config_path, 'different-digest', backup)
+        self.assertTrue(gateway.load_cloudcli_config()['desktopToolApprovals'])
+        setup_cloudcli.rollback_public_gateway_config(self.config_path, result['updated'], backup)
+        self.assertEqual(self.config_path.read_bytes(), before)
+
+    def test_manual_web_authorization_does_not_save_disallowed_public_configuration(self):
+        listener = self.home/setup_cloudcli.MANAGED_GATEWAY_STATE/'config.json'
+        listener.parent.mkdir(parents=True)
+        listener.write_text(json.dumps({'bind':'0.0.0.0'}))
+        original = self.config_path.read_bytes()
+        args = SimpleNamespace(long_context_models=None, desktop_questions=True, desktop_tool_approvals=None)
+        supplied = {'username':'manual-user', 'password':'fixture-only'}
+        with patch.object(setup_cloudcli, 'desktop_questions', return_value=supplied):
+            with self.assertRaisesRegex(ValueError, '--desktop-tool-approvals'):
+                setup_cloudcli.update_gateway_capabilities(self.config_path, args)
+            self.assertEqual(self.config_path.read_bytes(), original)
+            args.desktop_tool_approvals = True
+            setup_cloudcli.update_gateway_capabilities(self.config_path, args)
+        config = gateway.load_cloudcli_config()
+        self.assertEqual(config['desktopQuestions'], supplied)
+        self.assertTrue(config['desktopToolApprovals'])
+
     def test_rejected_saved_key_can_be_replaced_without_losing_route_settings(self):
         original = json.loads(self.config_path.read_text())
         key = 'fixture-replacement-key'
@@ -3249,6 +3289,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 status, problem = self.request(conversation('unused', messages=[{'role':'user','content':content}]))
                 self.assertEqual(status, 400, problem)
                 self.assertIn('CloudCLI 网页账户', problem['error']['message'])
+                self.assertIn('网关设置', problem['error']['message'])
         self.assertFalse(self.cloud.requests)
 
     def test_api_key_only_native_stop_retains_checkpoint_and_never_replays(self):

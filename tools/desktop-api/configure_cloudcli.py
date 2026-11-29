@@ -18,7 +18,7 @@ import sys
 import tempfile
 
 from desktop_gateway import (CLOUDCLI_CONFIG, CLOUDCLI_MODEL_ID, DEFAULT_CLOUDCLI_MODELS, DEFAULT_CLOUDCLI_PROJECT, CloudCliKeyRejected, GatewayError,
-                             cloudcli_config, cloudcli_extended_context,
+                             cloudcli_config, cloudcli_extended_context, cloudcli_requires_loopback,
                              cloudcli_web_login, cloudcli_web_origin, cloudcli_websocket,
                              load_cloudcli_config, verify_cloudcli_agent)
 from host_control_mcp import ToolError, bridge_arguments, call_tool, mac_workspace_path
@@ -28,6 +28,7 @@ COMPONENT = '/opt/safe-code/desktop-api/host_control_mcp.py'
 SERVER_NAME = 'safecode_host'
 CLIENT_ID = re.compile(r'[a-f0-9]{20}')
 MAX_SETTINGS_BYTES = 16 * 1024 * 1024
+MANAGED_GATEWAY_STATE = Path('.local/state/safe-code-desktop-api')
 
 
 def read_object(path, *, allow_missing=False):
@@ -51,15 +52,18 @@ def read_object(path, *, allow_missing=False):
 
 
 def atomic_settings(path, value, expected):
+    atomic_settings_bytes(path, (json.dumps(value, ensure_ascii=False, indent=2)+'\n').encode('utf-8'), expected)
+
+
+def atomic_settings_bytes(path, value, expected):
     original, _ = read_object(path, allow_missing=True)
     if original != expected:
         raise ValueError('Configuration changed during setup. Run the setup again.')
-    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, encoding='utf-8', delete=False) as target:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as target:
         staged = Path(target.name)
         try:
             os.fchmod(target.fileno(), 0o600)
-            json.dump(value, target, ensure_ascii=False, indent=2)
-            target.write('\n')
+            target.write(value)
             target.flush()
             os.fsync(target.fileno())
             os.replace(staged, path)
@@ -193,7 +197,28 @@ def authorize_cloudcli(pending_path, credentials, port, *, existing_login=None, 
     return key, credentials, not manual
 
 
-def prepare_public_gateway(home, state, options):
+def save_public_gateway_config(path, config, original, backup):
+    if backup is not None and original is not None:
+        atomic_settings_bytes(backup, original, None)
+    atomic_settings(path, config, original)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {'created': digest if original is None else None,
+            **({'updated': digest} if backup is not None and original is not None else {})}
+
+
+def rollback_public_gateway_config(path, digest, backup=None):
+    with setup_lock(path.parent):
+        original, _ = read_object(path, allow_missing=True)
+        if original is None or hashlib.sha256(original).hexdigest() != digest:
+            return
+        if backup is None:
+            path.unlink()
+        else:
+            saved, _ = read_object(backup)
+            atomic_settings_bytes(path, saved, original)
+
+
+def prepare_public_gateway(home, state, options, backup=None):
     """Verify saved credentials and use CloudCLI's loopback API to authorize new ones."""
     config_path = home/CLOUDCLI_CONFIG
     pending_path = config_path.with_name('cloudcli-gateway-onboarding.json')
@@ -207,11 +232,10 @@ def prepare_public_gateway(home, state, options):
         original, original_config = read_object(config_path, allow_missing=True)
         config = load_cloudcli_config(home)
         questions = config['desktopQuestions'] if config else None
-        trusted_ingress = config and (config['hostControl'] or (
-            questions and ('tokenFile' in questions or not config['desktopToolApprovals'])))
+        trusted_ingress = config and cloudcli_requires_loopback(config)
         bind = listener.get('bind', '127.0.0.1' if trusted_ingress else '0.0.0.0')
         direct = not ipaddress.ip_address(bind).is_loopback
-        if direct and trusted_ingress:
+        if direct and trusted_ingress and (not credentials or config['hostControl'] or 'tokenFile' in (questions or {})):
             raise ValueError('公网直连需要启用 Desktop 工具审批，且不能绑定共享的工作站。')
         port = options.get('port', config['port'] if config else 3001)
         if type(port) is not int or not 1 <= port <= 65535:
@@ -225,9 +249,9 @@ def prepare_public_gateway(home, state, options):
                     except GatewayError:
                         return {'cloudcliKeyRequired': True, 'cloudcliLoginRequired': True}
                     cloudcli_websocket()
-                if port != config['port']:
-                    atomic_settings(config_path, {**original_config, 'port': port}, original)
-                return {'bind': bind, 'created': None, 'cloudcliAccount': None}
+                saved = (save_public_gateway_config(config_path, {**original_config, 'port': port}, original, backup)
+                         if port != config['port'] else {'created': None})
+                return {'bind': bind, **saved, 'cloudcliAccount': None}
             except CloudCliKeyRejected:
                 pass
         key = options.get('apiKey')
@@ -264,9 +288,8 @@ def prepare_public_gateway(home, state, options):
                 except GatewayError:
                     return {'cloudcliKeyRequired': True, 'cloudcliLoginRequired': True}
                 cloudcli_websocket()
-        atomic_settings(config_path, {**original_config, **config}, original)
-        created = None if original else hashlib.sha256(config_path.read_bytes()).hexdigest()
-    return {'bind': bind, 'created': created, 'cloudcliAccount': supplied_login if show_account else None,
+        saved = save_public_gateway_config(config_path, {**original_config, **config}, original, backup)
+    return {'bind': bind, **saved, 'cloudcliAccount': supplied_login if show_account else None,
             'finishOnboarding': supplied_login is not None}
 
 
@@ -416,6 +439,11 @@ def update_gateway_capabilities(path, args):
         else:
             config['desktopQuestions'] = credentials
     set_desktop_tool_approvals(config, args.desktop_tool_approvals, config.get('desktopToolApprovals', False))
+    _, listener = read_object(path.parents[2]/MANAGED_GATEWAY_STATE/'config.json', allow_missing=True)
+    if (listener.get('bind') is not None and not ipaddress.ip_address(listener['bind']).is_loopback
+            and cloudcli_requires_loopback(config)):
+        raise ValueError('公网直连网关需要启用 Desktop 工具审批，且不能绑定共享工作站或使用令牌文件。'
+                         '请在 Safe Code 网关设置中授权，或使用 --desktop-questions --desktop-tool-approvals。未保存配置。')
     atomic_settings(path, config, original)
 
 
@@ -479,12 +507,9 @@ if __name__ == '__main__':
         config_path = Path.home()/CLOUDCLI_CONFIG
         with setup_lock(config_path.parent):
             config_path.with_name('cloudcli-gateway-onboarding.json').unlink(missing_ok=True)
-    elif len(sys.argv) == 3 and sys.argv[1] == '--rollback-public-gateway' and os.getuid():
-        config_path = Path.home()/CLOUDCLI_CONFIG
-        with setup_lock(config_path.parent):
-            original, _ = read_object(config_path, allow_missing=True)
-            if original and hashlib.sha256(original).hexdigest() == sys.argv[2]:
-                config_path.unlink()
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == '--rollback-public-gateway' and os.getuid():
+        rollback_public_gateway_config(Path.home()/CLOUDCLI_CONFIG, sys.argv[2],
+                                       Path(sys.argv[3]) if len(sys.argv) == 4 else None)
     elif len(sys.argv) == 2 and sys.argv[1] == '--validate-gateway-key' and os.getuid():
         try:
             config = load_cloudcli_config()
@@ -500,9 +525,10 @@ if __name__ == '__main__':
             print(json.dumps({'cloudcliKeyRequired': True}))
         except GatewayError as error:
             print(json.dumps({'cloudcliBackendError': str(error)}))
-    elif len(sys.argv) == 3 and sys.argv[1] == '--prepare-public-gateway' and os.getuid():
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == '--prepare-public-gateway' and os.getuid():
         try:
-            print(json.dumps(prepare_public_gateway(Path.home(), Path(sys.argv[2]), json.load(sys.stdin))))
+            backup = Path(sys.argv[3]) if len(sys.argv) == 4 else None
+            print(json.dumps(prepare_public_gateway(Path.home(), Path(sys.argv[2]), json.load(sys.stdin), backup)))
         except (ValueError, GatewayError) as error:
             print(json.dumps({'error': str(error)}))
         except (OSError, KeyError, TypeError, AttributeError):

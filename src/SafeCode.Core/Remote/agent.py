@@ -1919,7 +1919,13 @@ def install_safe_code_api(entry, command, options, work_python):
                     if (not key and (login or json.loads(probe.stdout)['needsSetup'] or pending.is_file())
                         and run([*work_python,'-I','-c','import websocket'],check=False,timeout=5).returncode):
                         apt(['python3-websocket'])
-                checked = json.loads(run([*configure,'--prepare-public-gateway',str(work_home/API_STATE)],
+                backup_args = []
+                if upgrading:
+                    rollback_dir = path/'rollback'
+                    rollback_dir.mkdir(mode=0o700)
+                    os.chown(rollback_dir,entry.pw_uid,entry.pw_gid)
+                    backup_args = [str(rollback_dir/'previous.json')]
+                checked = json.loads(run([*configure,'--prepare-public-gateway',str(work_home/API_STATE),*backup_args],
                     stdin=json.dumps(credentials),timeout=40).stdout)
                 if checked.get('error'):
                     raise ValueError(checked['error'])
@@ -1928,9 +1934,12 @@ def install_safe_code_api(entry, command, options, work_python):
                             if checked.get('cloudcliLoginRequired') else {})}
                 bind = checked['bind']
                 created = checked.get('created')
+                updated = checked.get('updated')
                 generated = checked.get('cloudcliAccount')
                 def rollback_config():
-                    if created:
+                    if updated:
+                        run([*configure,'--rollback-public-gateway',updated,*backup_args],timeout=8)
+                    elif created:
                         run([*configure,'--rollback-public-gateway',created],timeout=8)
                 def installed(state):
                     if generated:
@@ -1943,9 +1952,12 @@ def install_safe_code_api(entry, command, options, work_python):
                             pass
                     return state
                 if upgrading:
-                    if existing.get('enabled') and safe_code_api_admin(command, {'action':'settings'}).get('busy'):
+                    try:
+                        if existing.get('enabled') and safe_code_api_admin(command, {'action':'settings'}).get('busy'):
+                            raise RuntimeError('网关还有请求正在处理，请等网关空闲后再升级。')
+                    except (OSError,RuntimeError,subprocess.TimeoutExpired):
                         rollback_config()
-                        raise RuntimeError('网关还有请求正在处理，请等网关空闲后再升级。')
+                        raise
                     return installed(upgrade_safe_code_api(command, Path(folder), rollback_config, entry))
                 try:
                     run(['/bin/bash',str(Path(folder)/'install.sh'),entry.pw_name,bind,'45143'],
