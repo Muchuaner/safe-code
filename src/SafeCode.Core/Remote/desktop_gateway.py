@@ -1797,26 +1797,36 @@ class CloudCliProgress:
             if turn:
                 turn.changed.notify_all()
 
-    def notice(self, title, output=None, *, action=None):
-        body = '\n\n> **SafeCode** · '+title
+    def notice(self, title, output=None, *, action=None, alert=False):
+        # Routine activity goes out as thinking, so clients fold it away once the answer starts.
+        # Requests for action and failures (alert) stay in the answer, where they cannot be missed.
+        interactive = action is not None
+        kind = 'text' if interactive or alert else 'thinking'
+        lines = []
         if isinstance(output, str) and output.strip():
             preview = ''.join(c if c.isprintable() or c == '\n' else ' ' for c in output[:6000])
-            # Indented quoted code keeps Markdown and HTML from tool output inert.
-            body += '\n>\n'+'\n'.join('>     '+line for line in preview.split('\n')[:120])
+            lines = preview.split('\n')[:120]
             if len(output) > 6000 or preview.count('\n') >= 120:
-                body += '\n>     …'
-        if action:
-            body += '\n>\n> '+action
-        interactive = action is not None
+                lines.append('…')
+        if kind == 'thinking':
+            body = '\n\n[SafeCode] '+title+''.join('\n  '+line for line in lines)
+        else:
+            body = '\n\n> **SafeCode** · '+title
+            if lines:
+                # Indented quoted code keeps Markdown and HTML from tool output inert.
+                body += '\n>\n'+'\n'.join('>     '+line for line in lines)
+            if action:
+                body += '\n>\n> '+action
         limit = 32000 if interactive else 64000
         used = self.notice_chars[interactive]
         if used + len(body) > limit:
             if used <= limit:
                 self.notice_chars[interactive] = limit + 1
-                self.write('\n\n> **SafeCode** · 后续活动超出显示上限，可在 CloudCLI 查看。\n\n')
+                overflow = '后续活动超出显示上限，可在 CloudCLI 查看。'
+                self.write(('\n\n[SafeCode] ' if kind == 'thinking' else '\n\n> **SafeCode** · ')+overflow+'\n\n', kind)
             return
         self.notice_chars[interactive] += len(body)
-        self.write(body+'\n\n')
+        self.write(body+'\n\n', kind)
 
     @staticmethod
     def fields(data, keys):
@@ -2020,7 +2030,7 @@ class CloudCliProgress:
                 failed = True
                 if not self.device_failure:
                     detail = '连接超时' if 'timed out' in match[0] else '连接中断'
-                    self.notice(f'{self.device_name} SSH {detail}，本次命令未完成')
+                    self.notice(f'{self.device_name} SSH {detail}，本次命令未完成', alert=True)
                 self.device_failure = True
             elif retry and self.device_failure and not failed and output.strip():
                 self.device_failure = self.device_retry_reported = False
@@ -2173,7 +2183,7 @@ class CloudCliProgress:
             self.question(data, 'tool_use', action='可以在当前 Desktop 对话中回复。')
         self.summarize_activity()
         if self.other_models:
-            self.notice('CloudCLI 报告本轮使用了其他模型', '\n'.join(sorted(self.other_models)))
+            self.notice('CloudCLI 报告本轮使用了其他模型', '\n'.join(sorted(self.other_models)), alert=True)
         if isinstance(self.context_budget, dict):
             used, total = self.context_budget.get('used'), self.context_budget.get('total')
             if type(used) is int and type(total) is int and used >= 0 and total > 0:
@@ -2182,7 +2192,7 @@ class CloudCliProgress:
             self.notice('CloudCLI 已结束本轮，仍有请求未报告处理结果',
                         action=self.open_session()+'查看状态。')
         if not self.has_assistant_text and not self.sent:
-            self.notice('CloudCLI 已完成本轮，未返回额外的助手文字')
+            self.notice('CloudCLI 已完成本轮，未返回额外的助手文字', alert=True)
         if self.account_footer is not None and usage is not None:
             for line in self.account_footer(self.reported_model or self.model, usage):
                 self.notice(line)
@@ -2212,7 +2222,7 @@ class CloudCliProgress:
 
 class CloudCliSideProgress(CloudCliProgress):
     # The SDK shows only the answer in its side window. Activity belongs to its own run.
-    def notice(self, title, output=None, *, action=None):
+    def notice(self, title, output=None, *, action=None, alert=False):
         pass
 
 
@@ -2263,7 +2273,7 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
         kind, event_type = event.get('kind'), event.get('type')
         if kind == 'error' or event_type == 'error' or (kind != 'tool_result' and event.get('is_error') is True):
             if complete and isinstance(response, CloudCliSocketEvents) and response.following:
-                progress.notice('CloudCLI 的后台阶段返回了错误', event.get('message') or event.get('content'))
+                progress.notice('CloudCLI 的后台阶段返回了错误', event.get('message') or event.get('content'), alert=True)
                 continue
             raise cloudcli_failure(event, progress)
         if event_type == 'status' and event.get('message') not in ('Session started', 'Repository cloned and session started'):
