@@ -248,6 +248,258 @@ class CloudCLIStreamTests(unittest.TestCase):
         self.assertIn('CloudCLI 等待授权 `Bash`', content['text'])
         self.assertIn('printf hello', content['text'])
 
+    def test_bash_start_line_flushes_translated_progress_first(self):
+        from unittest.mock import Mock
+
+        translator = Mock(side_effect=['正在检查。', '检查完成。'])
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None, translate_answer=translator)
+        progress.feed({'kind': 'stream_delta', 'content': 'Checking.'})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'check',
+                       'toolInput': {'description': 'Check the fixture', 'command': 'secret command'}})
+        self.assertEqual(stream.text.call_args_list[0].args[0], '正在检查。')
+        self.assertIn('正在运行命令', stream.text.call_args_list[1].args[0])
+        progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Checking.'})
+        progress.feed({'kind': 'tool_result', 'toolId': 'check', 'content': 'private stdout'})
+        progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Done.'})
+        content, = progress.finish()
+        text = content['text']
+        self.assertLess(text.index('正在检查。'), text.index('正在运行命令'))
+        self.assertLess(text.index('正在运行命令'), text.index('`Bash` 已完成'))
+        self.assertLess(text.index('`Bash` 已完成'), text.index('检查完成。'))
+        self.assertIn('secret command', text)
+        self.assertIn('private stdout', text)
+        self.assertNotIn('已返回', text)
+        self.assertEqual(text.count('工具调用 1 次'), 1)
+        self.assertEqual([args[0] for args, _ in translator.call_args_list], ['Checking.', 'Done.'])
+
+    def test_bash_without_assistant_text_shows_start_and_done_each(self):
+        from unittest.mock import Mock
+
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None)
+        for identifier in ('check', 'retry'):
+            progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': identifier})
+            progress.feed({'kind': 'tool_result', 'toolId': identifier})
+        joined = ''.join(call.args[0] for call in stream.text.call_args_list)
+        self.assertEqual(joined.count('正在运行命令'), 2)
+        self.assertEqual(joined.count('`Bash` 已完成'), 1)
+        self.assertNotIn('正在执行工具操作', joined)
+        content, = progress.finish()
+        self.assertEqual(content['text'].count('工具调用 2 次'), 1)
+        self.assertIn('未返回额外的助手文字', content['text'])
+
+    def test_nested_bash_reports_start_and_done_with_command_and_output(self):
+        from unittest.mock import Mock
+
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None)
+        progress.feed({'kind': 'tool_use', 'toolName': 'Agent', 'toolId': 'parent',
+                       'toolInput': {'description': 'Fixture subagent'}})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'child', 'parentToolUseId': 'parent',
+                       'toolInput': {'command': 'secret command'}})
+        progress.feed({'kind': 'tool_result', 'toolId': 'child', 'parentToolUseId': 'parent', 'content': 'secret stdout'})
+        content, = progress.finish()
+        text = content['text']
+        self.assertIn('子任务 · 正在运行命令', text)
+        self.assertIn('子任务 · `Bash` 已完成', text)
+        self.assertIn('Fixture subagent', text)
+        self.assertIn('secret command', text)
+        self.assertIn('secret stdout', text)
+        self.assertNotIn('已返回', text)
+
+    def test_bash_cards_emit_native_server_tool_blocks_and_history_strips_them(self):
+        from unittest.mock import Mock
+
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None)
+        progress.bash_cards = True
+        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'c1',
+                       'toolInput': {'command': 'echo hi'}})
+        progress.feed({'kind': 'tool_result', 'toolId': 'c1', 'content': 'hi'})
+        kinds = [b['type'] for b in progress.parts]
+        self.assertIn('server_tool_use', kinds)
+        self.assertIn('bash_code_execution_tool_result', kinds)
+        card = next(b for b in progress.parts if b['type'] == 'server_tool_use')
+        self.assertEqual(card['name'], 'bash_code_execution')
+        self.assertTrue(card['id'].startswith('srvtoolu_sc'))
+        events = list(gateway.sse_content_block(card, 0))
+        self.assertEqual(events[0][0], 'content_block_start')
+        self.assertEqual(events[1][1]['delta']['type'], 'input_json_delta')
+        for block in progress.parts:
+            self.assertTrue(gateway.gateway_activity_block(block))
+        self.assertEqual(list(gateway.visible_history([{'role': 'assistant', 'content': progress.parts}])), [])
+        transcript = gateway.recovery_transcript([{'role': 'assistant', 'content': progress.parts}])
+        self.assertNotIn('bash_code_execution', transcript)
+        self.assertNotIn('echo hi', transcript)
+
+    def test_native_blocks_replay_through_finish_with_contiguous_indices(self):
+        from unittest.mock import Mock
+
+        turn = gateway.ActiveCloudCliTurn([])
+        progress = gateway.CloudCliProgress(None, None)
+        turn.parts = progress.parts
+        progress.bash_cards = True
+        progress.write_part('Before.')
+        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'bash',
+                       'toolInput': {'command': 'fixture'}})
+        progress.report_thinking('Thinking.')
+        progress.feed({'kind': 'tool_result', 'toolId': 'bash', 'content': 'Output.'})
+        progress.write_part('After.')
+        content = [*progress.parts, {'type': 'tool_use', 'id': 'next', 'name': 'Fixture', 'input': {}}]
+        response = gateway.CloudCliBackend.result(MODEL, None, content, {}, 'tool_use')
+        turn.complete(response)
+        handler = Mock()
+        stream = gateway.CloudCliMessagesStream(handler, MODEL)
+        with patch.object(stream, 'disconnected', return_value=False):
+            recovered = turn.resume(stream)
+        stream.finish(recovered)
+        calls = [call.args for call in handler.send_sse.call_args_list]
+        self.assertEqual([(payload['index'], payload['content_block']['type']) for event, payload in calls
+                          if event == 'content_block_start'], list(enumerate([
+                              'text', 'server_tool_use', 'thinking', 'bash_code_execution_tool_result',
+                              'text', 'tool_use'])))
+        self.assertEqual([payload['index'] for event, payload in calls if event == 'content_block_stop'],
+                         [0, 1, 2, 3, 4, 5])
+        self.assertEqual([payload['delta']['text'] for event, payload in calls
+                          if event == 'content_block_delta' and payload['delta']['type'] == 'text_delta'],
+                         ['Before.', 'After.'])
+        self.assertEqual(stream.index, len(content))
+
+    def test_steer_cursor_after_native_and_inside_thinking(self):
+        from unittest.mock import Mock
+
+        turn = gateway.ActiveCloudCliTurn([])
+        progress = gateway.CloudCliProgress(None, None)
+        turn.parts = progress.parts
+        progress.bash_cards = True
+        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'bash',
+                       'toolInput': {'command': 'fixture'}})
+        native_cursor = turn.cursor()
+        progress.report_thinking('Seen and ')
+        thinking_cursor = turn.cursor()
+        progress.report_thinking('new.')
+        progress.feed({'kind': 'tool_result', 'toolId': 'bash', 'content': 'Output.'})
+        progress.write_part('Answer.')
+        response = gateway.CloudCliBackend.result(MODEL, None, progress.parts, {}, 'end_turn')
+        turn.complete(response)
+        for cursor, thinking in ((native_cursor, 'Seen and new.'), (thinking_cursor, 'new.')):
+            with self.subTest(cursor=cursor):
+                receipt = gateway.DesktopSteerReceipt([], gateway.CloudCliBackend.local_reply(MODEL, 'Accepted.'), cursor)
+                handler = Mock()
+                stream = gateway.CloudCliMessagesStream(handler, MODEL)
+                with patch.object(stream, 'disconnected', return_value=False):
+                    recovered = turn.resume(stream, receipt)
+                stream.finish(recovered)
+                self.assertEqual(recovered['content'], [
+                    {'type': 'text', 'text': 'Accepted.'},
+                    {'type': 'thinking', 'thinking': thinking, 'signature': ''},
+                    *progress.parts[2:]])
+                self.assertEqual([call.args[1]['content_block']['type'] for call in handler.send_sse.call_args_list
+                                  if call.args[0] == 'content_block_start'],
+                                 ['text', 'thinking', 'bash_code_execution_tool_result', 'text'])
+
+    def test_native_block_notifies_a_waiting_reconnecting_reader(self):
+        from unittest.mock import Mock
+
+        turn = gateway.ActiveCloudCliTurn([])
+        progress = gateway.CloudCliProgress(None, None)
+        progress.bash_cards = True
+        progress.resume_turn = turn
+        turn.parts = progress.parts
+        handler = Mock()
+        stream = gateway.CloudCliMessagesStream(handler, MODEL)
+        waiting, delivered = threading.Event(), threading.Event()
+        wait = turn.changed.wait
+
+        def wait_for_change(_timeout):
+            waiting.set()
+            return wait(10)
+
+        def observe(event, payload):
+            if event == 'content_block_start' and payload['content_block']['type'] == 'server_tool_use':
+                delivered.set()
+
+        handler.send_sse.side_effect = observe
+        with patch.object(turn.changed, 'wait', side_effect=wait_for_change), patch.object(
+                stream, 'disconnected', return_value=False), ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(turn.resume, stream)
+            try:
+                self.assertTrue(waiting.wait(2))
+                progress.bash_start('bash', None, {'command': 'fixture'})
+                self.assertTrue(delivered.wait(2), 'native blocks must wake a waiting reader')
+            finally:
+                turn.complete(gateway.CloudCliBackend.result(MODEL, None, progress.parts, {}, 'end_turn'))
+            reader.result(timeout=2)
+
+    def test_bash_cards_reserve_results_within_serialized_byte_budget(self):
+        progress = gateway.CloudCliProgress(None, None)
+        progress.bash_cards = True
+        for number in range(12):
+            progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': str(number),
+                           'toolInput': {'command': '\x01"\\' * 200}})
+        for number in reversed(range(12)):
+            progress.feed({'kind': 'tool_result', 'toolId': str(number), 'isError': True,
+                           'toolResult': {'exitCode': 17}, 'content': '错误\x01"\\' * 1100})
+        content = progress.finish()
+        cards = [part for part in content if gateway.gateway_activity_block(part)]
+        starts = [part['id'] for part in cards if part['type'] == 'server_tool_use']
+        results = [part for part in cards if part['type'] == 'bash_code_execution_tool_result']
+        self.assertGreaterEqual(len(starts), 2)
+        self.assertCountEqual(starts, [part['tool_use_id'] for part in results])
+        self.assertTrue(all(part['content']['return_code'] == 17 for part in results))
+        self.assertTrue(any(part['content']['stderr'].startswith('错误') for part in results))
+        self.assertLessEqual(sum(len(json.dumps(part, ensure_ascii=False).encode()) for part in cards), 32000)
+
+    def test_bash_result_preserves_plain_json_alongside_recognized_blocks(self):
+        for output, expected in (
+                ('[]', '[]'), ('[{"type":"custom","value":1}]', '[{"type":"custom","value":1}]'),
+                ('[{"type":"text","value":1}]', '[{"type":"text","value":1}]'),
+                ('[{"type":"text","text":"fixture"}]', 'fixture'),
+                ('[{"type":"image","source":{}}]', '')):
+            with self.subTest(output=output):
+                progress = gateway.CloudCliProgress(None, None)
+                progress.bash_cards = True
+                progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'bash',
+                               'toolInput': {'command': 'fixture'}})
+                progress.feed({'kind': 'tool_result', 'toolId': 'bash', 'content': output})
+                self.assertEqual(progress.parts[-1]['content']['stdout'], expected)
+
+    def test_edit_previews_keep_valid_lines_when_other_fields_are_not_strings(self):
+        progress = gateway.CloudCliProgress(None, None)
+        for tool, data, expected in (
+                ('Edit', {'old_string': ['ignored'], 'new_string': 'added'}, '+added'),
+                ('MultiEdit', {'edits': [{'old_string': 'removed', 'new_string': 3}]}, '-removed')):
+            with self.subTest(tool=tool):
+                try:
+                    markdown = progress.tool_input_markdown(tool, data)
+                except AttributeError as error:
+                    self.fail(f'{tool} must tolerate non-string parameters: {error}')
+                self.assertIn(expected, markdown)
+
+    def test_recovery_filters_legacy_and_fresh_tool_trace_without_changing_history_hash(self):
+        legacy = ('Legacy introduction.\n\n> **SafeCode** · 正在运行命令\n>\n>     命令: old fixture\n\n'
+                  '\n\n> **SafeCode** · `Bash` 已完成\n>\n>     private old output\n\nLegacy conclusion.')
+        progress = gateway.CloudCliProgress(None, None)
+        progress.write_answer('New introduction.')
+        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'bash',
+                       'toolInput': {'command': 'new fixture'}})
+        progress.feed({'kind': 'tool_result', 'toolId': 'bash', 'content': 'private new output'})
+        progress.feed({'kind': 'text', 'role': 'assistant',
+                       'content': 'New conclusion.\n\n> **SafeCode** · user-facing quotation'})
+        history = [{'role': 'assistant', 'content': legacy},
+                   {'role': 'assistant', 'content': progress.finish()},
+                   {'role': 'user', 'content': '> **SafeCode** · 正在运行命令'}]
+        expected_signature = gateway.signature(history)
+        transcript = [json.loads(row) for row in gateway.recovery_transcript(history).splitlines()]
+        self.assertEqual(transcript, [
+            {'role': 'assistant', 'content': ['Legacy introduction.\n\nLegacy conclusion.']},
+            {'role': 'assistant', 'content': ['New introduction.\n\nNew conclusion.\n\n'
+                                              '> **SafeCode** · user-facing quotation']},
+            {'role': 'user', 'content': ['> **SafeCode** · 正在运行命令']}])
+        self.assertEqual(gateway.history_signature(history, 'cloudcli'), expected_signature)
+        self.assertEqual(gateway.history_prefixes(history)[expected_signature], len(history))
+
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
         handler = Mock()
@@ -706,15 +958,25 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
     def test_live_stream_shows_intermediate_events_before_completion_and_can_resume(self):
         first_prompt = 'Run a harmless fixture command'
-        self.cloud.pause_after_frame = 4
+        self.cloud.pause_after_frame = 14
         self.cloud.release_stream = threading.Event()
         self.cloud.reply = (200, [
             {'type': 'session-id', 'sessionId': CLOUD_SESSION},
             {'kind': 'thinking', 'content': 'Reasoning excerpt from the fixture'},
+            {'kind': 'stream_delta', 'content': 'Checking '},
+            {'kind': 'stream_delta', 'content': 'the fixture.'},
+            {'kind': 'text', 'role': 'assistant', 'content': 'Checking the fixture.'},
             {'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'upstream-tool', 'toolInput': {'command': 'fixture command'}},
             {'kind': 'tool_result', 'toolId': 'upstream-tool', 'content': 'fixture command output'},
-            {'kind': 'stream_delta', 'content': 'Fixture '},
-            {'kind': 'stream_end'},
+            {'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'failed-tool'},
+            {'kind': 'tool_result', 'toolId': 'failed-tool', 'content': 'private stderr', 'isError': True},
+            {'kind': 'text', 'role': 'assistant', 'content': 'Retrying the fixture.'},
+            {'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'retry-tool'},
+            {'kind': 'tool_result', 'toolId': 'retry-tool'},
+            {'kind': 'permission_request', 'requestId': 'fixture-approval', 'toolName': 'Bash'},
+            {'kind': 'permission_resolved', 'requestId': 'fixture-approval'},
+            {'kind': 'task_notification', 'taskId': 'fixture-task', 'status': 'completed', 'summary': 'Background check finished.'},
+            {'kind': 'stream_delta', 'content': 'Fixture '}, {'kind': 'stream_end'},
             {'kind': 'text', 'role': 'assistant', 'content': 'Fixture reply'},
             {'kind': 'complete', 'exitCode': 0}, {'type': 'done'},
         ])
@@ -730,15 +992,24 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     self.assertTrue(line)
                     if line.startswith(b'data: '):
                         decoded.append(json.loads(line[6:]))
-                        if decoded[-1].get('delta', {}).get('text') == 'Fixture ':
+                        if 'Background check finished.' in decoded[-1].get('delta', {}).get('text', ''):
                             break
                 self.assertFalse(self.cloud.release_stream.is_set())
                 self.assertNotIn('message_stop', [event['type'] for event in decoded])
                 prefix = ''.join(event['delta'].get('text', '') for event in decoded if event['type'] == 'content_block_delta')
-                self.assertIn('正在执行工具操作', prefix)
-                self.assertIn('正在运行 `Bash`', prefix)
-                self.assertLess(prefix.index('`Bash` 已返回'), prefix.index('Fixture '))
-                self.assertNotIn('fixture command', prefix)
+                self.assertEqual(prefix.count('Checking the fixture.'), 1)
+                self.assertEqual(prefix.count('正在运行命令'), 3)
+                self.assertEqual(prefix.count('`Bash` 已完成'), 1)
+                self.assertLess(prefix.index('Checking the fixture.'), prefix.index('正在运行命令'))
+                self.assertLess(prefix.index('正在运行命令'), prefix.index('`Bash` 已完成'))
+                self.assertLess(prefix.index('Checking the fixture.'), prefix.index('`Bash` 失败'))
+                self.assertLess(prefix.index('`Bash` 失败'), prefix.index('Retrying the fixture.'))
+                self.assertIn('`Bash` 等待授权', prefix)
+                self.assertNotIn('Fixture reply', prefix)
+                for notice in ('正在执行工具操作', '正在运行 `Bash`', '`Bash` 已返回'):
+                    self.assertNotIn(notice, prefix)
+                self.assertIn('fixture command', prefix)
+                self.assertIn('private stderr', prefix)
                 self.assertNotIn('bash_code_execution', json.dumps(decoded))
                 self.assertNotIn('Reasoning excerpt from the fixture', prefix)
                 self.assertEqual([(event['index'], event['content_block']['type']) for event in decoded
@@ -752,7 +1023,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
         visible = prefix + ''.join(event['delta'].get('text', '') for event in tail if event['type'] == 'content_block_delta')
         self.assertEqual(tail[-1]['type'], 'message_stop')
         self.assertEqual(visible.count('Fixture reply'), 1)
-        self.assertEqual(visible.count('工具调用 1 次'), 1)
+        self.assertEqual(visible.count('工具调用 3 次'), 1)
+        self.assertIn('后台任务 1 项', visible)
+        self.assertIn('其中 1 项操作未成功', visible)
+        self.assertEqual(len(self.cloud.requests), 1)
         self.assertIn(CLOUD_SESSION, visible)
         self.assertEqual([event['index'] for event in decoded+tail if event['type'] == 'content_block_stop'], [0, 1, 2])
         self.assertEqual(self.request(conversation('unused', messages=[
@@ -3260,7 +3534,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         progress.feed({'kind': 'tool_use', 'toolName': 'Read', 'toolId': 'remote'})
         result = {'kind': 'tool_result', 'toolId': 'remote', 'isError': True, 'content': json.dumps([
             {'type': 'image', 'source': {'data': 'opaque-image-data'}},
-            {'type': 'text', 'text': 'first line\n' + 'x'*3000 + 'hidden tail'}
+            {'type': 'text', 'text': 'first line\n' + 'x'*9000 + 'hidden tail'}
         ])}
         progress.feed(result)
         progress.feed(result)
@@ -3269,6 +3543,423 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(visible.count('first line'), 1)
         self.assertNotIn('opaque-image-data', visible)
         self.assertNotIn('hidden tail', visible)
+
+    def test_todowrite_renders_checklist_and_edit_renders_diff(self):
+        progress = gateway.CloudCliProgress(None, None)
+        progress.feed({'kind': 'tool_use', 'toolName': 'TodoWrite', 'toolId': 't',
+                       'toolInput': {'todos': [{'content': 'step one', 'status': 'completed'},
+                                               {'content': 'step two', 'status': 'pending'}]}})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Edit', 'toolId': 'e',
+                       'toolInput': {'old_string': 'a=1', 'new_string': 'a=2'}})
+        visible = progress.finish()[0]['text']
+        self.assertIn('- [x] step one', visible)
+        self.assertIn('- [ ] step two', visible)
+        self.assertIn('```diff', visible)
+        self.assertIn('-a=1', visible)
+        self.assertIn('+a=2', visible)
+
+    def test_subagent_output_is_indented_under_its_owner(self):
+        progress = gateway.CloudCliProgress(None, None)
+        progress.feed({'kind': 'tool_use', 'toolName': 'Agent', 'toolId': 'p',
+                       'toolInput': {'description': 'Owner agent'}})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Read', 'toolId': 'c', 'parentToolUseId': 'p'})
+        progress.feed({'kind': 'tool_result', 'toolId': 'c', 'parentToolUseId': 'p', 'content': 'nested line'})
+        visible = progress.finish()[0]['text']
+        self.assertIn('Owner agent', visible)
+        self.assertIn('    nested line', visible)
+
+    def test_mounted_workspace_uses_native_tools_and_skills(self):
+        backend = object.__new__(gateway.CloudCliBackend)
+        backend.device = None
+        backend.config = {'hostControl': {'clientId': 'a'*20, 'workspace': '/Users/x/proj',
+                                          'mountedProjectPath': '/mnt/vps/proj'},
+                          'projectPath': '/mnt/vps/proj'}
+        text = backend.host_instruction('/mnt/vps/proj', '/Users/x/proj', mounted=True)
+        self.assertIn('mounted on the VPS', text)
+        self.assertIn('CLAUDE.md', text)
+        self.assertNotIn('ssh', text.lower())
+
+    def test_mcp_proxy_prefix_filter_and_errors(self):
+        import mcp_proxy
+
+        class FakeTransport:
+            def servers(self, *, timeout):
+                return ['a', 'b', 'c']
+
+            def tools(self, s, *, timeout):
+                return [{'name': 't1'}]
+
+            def call(self, s, t, args, timeout):
+                if s == 'b':
+                    raise TimeoutError()
+                return {'content': [{'type': 'text', 'text': s + ':' + t}]}
+
+        p = mcp_proxy.McpProxy(FakeTransport(), ['a', 'b'])
+        self.assertEqual([t['name'] for t in p.list_tools()],
+                         ['mcp__local__a__t1', 'mcp__local__b__t1'])
+        self.assertEqual(mcp_proxy.parse_prefixed('mcp__local__a__t1'), ('a', 't1'))
+        self.assertIsNone(mcp_proxy.parse_prefixed('bogus'))
+        self.assertEqual(p.call_tool('mcp__local__a__t1', {})['content'][0]['text'], 'a:t1')
+        self.assertTrue(p.call_tool('mcp__local__b__t1', {})['isError'])
+        self.assertTrue(p.call_tool('mcp__local__c__t1', {})['isError'])
+        self.assertTrue(p.call_tool('nope', {})['isError'])
+
+    def test_mcp_proxy_round_trips_server_names_with_underscores(self):
+        import mcp_proxy
+
+        names = [('notes', 'team__read'), ('notes__team', 'read'),
+                 ('notes', '_read'), ('notes_', 'read')]
+        encoded = [mcp_proxy.prefixed(server, tool) for server, tool in names]
+        self.assertEqual(len(set(encoded)), len(names))
+        self.assertEqual([mcp_proxy.parse_prefixed(name) for name in encoded], names)
+
+    def test_mcp_proxy_entry_registered_when_enabled(self):
+        backend = object.__new__(gateway.CloudCliBackend)
+        backend.config = {'mcpProxy': {'enabled': True, 'servers': ['a']},
+                          'hostControl': {'clientId': 'a'*20}}
+        entry = backend.proxy_tool_entry()
+        self.assertEqual(entry['type'], 'stdio')
+        self.assertIn('mcp_proxy.py', ' '.join(entry['args']))
+        self.assertIn('a', entry['args'])
+
+    def test_mcp_proxy_stdio_serve_framing(self):
+        import io
+        import mcp_proxy
+
+        class T:
+            def servers(self, *, timeout):
+                return ['a']
+
+            def tools(self, s, *, timeout):
+                return [{'name': 't1'}]
+
+            def call(self, s, t, args, timeout):
+                return {'content': []}
+
+        out = io.StringIO()
+        mcp_proxy.serve(io.StringIO(
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call",'
+            '"params":{"name":"mcp__local__a__t1","arguments":{}}}\n'),
+            out, mcp_proxy.McpProxy(T(), ['a']))
+        lines = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual(lines[0]['result']['tools'][0]['name'], 'mcp__local__a__t1')
+        self.assertEqual(lines[1]['id'], 2)
+
+    def test_mcp_proxy_stdio_recovers_after_discovery_failure(self):
+        import io
+        import mcp_proxy
+
+        class OfflineTransport:
+            def servers(self, *, timeout):
+                raise TimeoutError()
+
+        out = io.StringIO()
+        mcp_proxy.serve(io.StringIO(
+            '[]\n'
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
+            '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'),
+            out, mcp_proxy.McpProxy(OfflineTransport(), ['fixture']))
+        discovery, ping = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(discovery['id'], 1)
+        self.assertIn('error', discovery)
+        self.assertEqual(ping, {'jsonrpc': '2.0', 'id': 2, 'result': {}})
+
+    def test_mcp_discovery_shares_one_timeout_across_servers(self):
+        import mcp_proxy
+
+        observed = []
+
+        class Transport:
+            def servers(self, *, timeout):
+                observed.append(timeout)
+                return ['first', 'second']
+
+            def tools(self, server, *, timeout):
+                observed.append(timeout)
+                return [{'name': 'tool'}]
+
+        proxy = mcp_proxy.McpProxy(Transport(), ['first', 'second'])
+        with patch.object(mcp_proxy, 'monotonic', side_effect=[100, 110, 161], create=True):
+            with self.assertRaises(TimeoutError):
+                proxy.list_tools()
+        self.assertEqual(observed, [60, 50])
+
+    def test_mcp_proxy_script_runs_the_pending_entrypoint(self):
+        result = subprocess.run([sys.executable, str(REMOTE / 'mcp_proxy.py'), '--servers', 'fixture'],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('transport pending real-VPS verification', result.stderr)
+
+    def test_project_settings_update_rewrites_mismatch(self):
+        import tempfile
+        import pathlib
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d)/'.mcp.json'
+            gateway.CloudCliBackend.project_settings(p, {'mcpServers': {'a': 1}})
+            with self.assertRaises(ValueError):
+                gateway.CloudCliBackend.project_settings(p, {'mcpServers': {'b': 2}})
+            gateway.CloudCliBackend.project_settings(p, {'mcpServers': {'b': 2}}, update=True)
+            self.assertEqual(json.loads(p.read_text()), {'mcpServers': {'b': 2}})
+
+    def test_cua_gate_and_metadata_strip(self):
+        import struct
+        import cua_proxy
+        g = cua_proxy.CuaGate(enabled=True, granted=True)
+        self.assertEqual(g.check('screenshot', now=0), 'ok')
+        self.assertEqual(g.check('bogus', now=0), 'unknown_tool')
+        self.assertEqual(cua_proxy.CuaGate().check('screenshot', now=0), 'denied')
+        self.assertEqual(cua_proxy.CuaGate(enabled=True, granted=True, killed=True)
+                         .check('screenshot', now=0), 'denied')
+        g2 = cua_proxy.CuaGate(enabled=True, granted=True)
+        for _ in range(60):
+            g2.check('click', now=0)
+        self.assertEqual(g2.check('click', now=0), 'rate_limited')
+
+        def chunk(t, payload):
+            return struct.pack('>I', len(payload)) + t + payload + b'\0\0\0\0'
+        png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', b'x') + chunk(b'eXIf', b'gps')
+               + chunk(b'IDAT', b'y') + chunk(b'IEND', b''))
+        stripped = cua_proxy.strip_png_metadata(png)
+        self.assertNotIn(b'eXIf', stripped)
+        self.assertIn(b'IDAT', stripped)
+        app1 = b'\xff\xe1' + struct.pack('>H', 10) + b'Exif\x00\x00' + b'gg'
+        jpeg = b'\xff\xd8' + app1 + b'\xff\xd9'
+        self.assertNotIn(b'Exif', cua_proxy.strip_jpeg_exif(jpeg))
+        sos = b'\xff\xda' + struct.pack('>H', 4) + b'\x00\x00' + b'\x01\x02\x03entropy'
+        jpeg2 = b'\xff\xd8' + app1 + sos
+        out2 = cua_proxy.strip_jpeg_exif(jpeg2)
+        self.assertNotIn(b'Exif', out2)
+        self.assertTrue(out2.endswith(b'\x01\x02\x03entropy'))
+
+    def test_cua_strips_jpeg_app_metadata_through_multiple_scans(self):
+        import struct
+        import cua_proxy
+
+        def segment(code, data):
+            return b'\xff' + bytes([code]) + struct.pack('>H', len(data) + 2) + data
+
+        exif = segment(0xE1, b'Exif\x00\x00+08:00')
+        xmp = segment(0xE1, b'http://ns.adobe.com/xap/1.0/\x00+08:00')
+        scan = segment(0xDA, b'\x00\x00') + b'\x10\xff\x00\x20\xff\xd0\x30'
+        image = b'\xff\xd8\xff' + exif + scan + xmp + scan + b'\xff\xd9trailing metadata'
+        self.assertEqual(cua_proxy.strip_jpeg_exif(image), b'\xff\xd8' + scan + scan + b'\xff\xd9')
+
+    def test_bound_mounted_project_gets_mount_instruction(self):
+        backend = object.__new__(gateway.CloudCliBackend)
+        backend.device = None
+        backend.config = {'hostControl': {'clientId': 'a'*20, 'workspace': '/Users/x/proj',
+                                          'mountedProjectPath': '/mnt/vps/proj'}}
+        text = backend.host_instruction('/mnt/vps/proj', '', mounted=True)
+        self.assertIn('mounted on the VPS', text)
+        self.assertNotIn('/Users/x/proj', text)
+
+    def test_mount_config_routes_only_the_configured_workspace(self):
+        mount = self.home / 'mounted-project'
+        mount.mkdir()
+        mounted = self.use_patch(patch.object(gateway.CloudCliBackend, 'workspace_mount_active', return_value=True))
+        workspace = '/Users/example/Workspace'
+        sibling = '/Users/example/Other'
+        self.config['hostControl'] = {'clientId': CLIENT_ID, 'workspace': workspace,
+                                      'projectWorkspaces': [workspace, sibling],
+                                      'mountedProjectPath': str(mount)}
+        self.save_config()
+        self.start_gateway()
+        first = conversation('Open mounted workspace.', system=desktop_environment(workspace))
+        status, reply = self.request(first)
+        self.assertEqual(status, 200, reply)
+        upstream = self.cloud.requests[-1][2]
+        self.assertEqual(upstream['projectPath'], str(mount))
+        self.assertIn('CLAUDE.md', upstream['message'])
+        self.assertNotIn(workspace, upstream['message'])
+        self.start_gateway()
+        followup = conversation('unused', system=first['system'], messages=[
+            *first['messages'], {'role': 'assistant', 'content': reply['content']},
+            {'role': 'user', 'content': 'Continue in the mounted workspace.'},
+        ])
+        status, reply = self.request(followup)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(self.cloud.requests[-1][2]['projectPath'], str(mount))
+        other_project, _ = self.manager.cloudcli.project_for_directory(gateway.PurePosixPath(sibling))
+        self.assertNotEqual(other_project, str(mount))
+        followup['messages'] += [{'role': 'assistant', 'content': reply['content']},
+                                 {'role': 'user', 'content': 'Continue after the mount went away.'}]
+        mounted.return_value = False
+        self.assertEqual(self.request(followup)[0], 409)
+        self.assertEqual(len(self.cloud.requests), 2)
+        mounted.return_value = True
+        other_mount = self.home / 'another-mount'
+        other_mount.mkdir()
+        self.config['hostControl']['mountedProjectPath'] = str(other_mount)
+        self.save_config()
+        self.start_gateway()
+        self.assertEqual(self.request(followup)[0], 409)
+        self.assertEqual(len(self.cloud.requests), 2)
+        self.config['hostControl']['mountedProjectPath'] = 'relative-mount'
+        with self.assertRaises(ValueError):
+            gateway.cloudcli_config(self.config)
+
+    def test_bound_mount_keeps_binding_across_followups(self):
+        mount = self.home / 'mounted-project'
+        mount.mkdir()
+        self.use_patch(patch.object(gateway.CloudCliBackend, 'workspace_mount_active', return_value=True))
+        workspace = '/Users/example/Workspace'
+        self.config['hostControl'] = {'clientId': CLIENT_ID, 'workspace': workspace, 'mountedProjectPath': str(mount)}
+        self.enable_cloudcli_web_fixture()
+        project_id = str(uuid.uuid4())
+        bindings = [{'project_id': project_id, 'directory': workspace, 'path': str(self.project)}]
+        sent = []
+
+        def activate(key, sources):
+            self.manager.restore_desktop_history = True
+            backend = self.manager.cloudcli
+            backend.device = {'id': 'ssh-'+CLIENT_ID, 'platform': 'macos', 'hostname': 'Fixture',
+                              'alias': 'fixture', 'command': 'ssh fixture', 'workspace_machine': 'a'*64}
+            backend.project_bindings = lambda: bindings
+            backend.managed_projects = lambda: [{'project_id': project_id, 'path': str(self.project)}]
+            backend.desktop_key = key
+            backend.portable_sources = lambda: sources
+            return backend.path
+
+        def open_socket(*args, **kwargs):
+            def send(command):
+                sent.append(command)
+                session = command['sessionId']
+                socket.events = iter([
+                    {'kind': 'text', 'role': 'assistant', 'content': 'Bound mount reply.', 'sessionId': session},
+                    {'kind': 'complete', 'exitCode': 0, 'sessionId': session},
+                ])
+            socket = ChatSocketFixture(send)
+            return socket
+
+        first_path = activate('b'*64, [])
+        first = conversation('Open the bound mount.', system=desktop_environment(workspace),
+                             _safeCodePortableHistory=True)
+        with patch.object(gateway, 'cloudcli_websocket', return_value=(open_socket, OSError)):
+            status, reply = self.request(first)
+            self.assertEqual(status, 200, reply)
+            self.assertEqual(self.cloud.created_sessions[-1]['projectPath'], str(mount))
+            self.assertIn('mounted on the VPS', sent[0]['content'])
+            self.working_state = self.home/'rotated-key-state'
+            self.working_state.mkdir()
+            self.start_gateway()
+            rotated_path = activate('c'*64, [('b'*64, first_path)])
+            self.cloud.existing_session = {'sessionId': sent[0]['sessionId']}
+            followup = conversation('unused', system=first['system'], _safeCodePortableHistory=True, messages=[
+                *first['messages'], {'role': 'assistant', 'content': reply['content']},
+                {'role': 'user', 'content': 'Continue in the bound mount.'},
+            ])
+            status, reply = self.request(followup)
+            self.assertEqual(status, 200, reply)
+            self.assertEqual(sent[0]['sessionId'], sent[1]['sessionId'])
+            with closing(sqlite3.connect(rotated_path)) as db:
+                saved_mount = db.execute('SELECT path FROM session_project_mounts WHERE session=?',
+                                         (sent[1]['sessionId'],)).fetchone()
+            self.assertEqual(saved_mount, (str(mount),))
+            bindings.clear()
+            followup['messages'] += [
+                {'role': 'assistant', 'content': reply['content']},
+                {'role': 'user', 'content': 'Continue after removing the binding.'},
+            ]
+            self.assertEqual(self.request(followup)[0], 403)
+            self.assertEqual(len(sent), 2)
+
+    def test_managed_mount_owner_accepts_any_file_bridge_client(self):
+        account = gateway.Path.home().name
+        root = gateway.PurePosixPath('/mnt/safe-code')
+        owner = gateway.CloudCliBackend.workspace_mount_owner
+        self.assertTrue(owner(root/account/'0123456789abcdef0123'/('p'+'a'*20)))
+        self.assertTrue(owner(root/account/'0123456789abcdef0123'/'m3'))
+        self.assertFalse(owner(root/'another-account'/'0123456789abcdef0123'/('p'+'a'*20)))
+        self.assertFalse(owner(root/account/'0123456789abcdef0123'/'project'))
+        self.assertTrue(owner(gateway.PurePosixPath('/srv/mount/project')))
+
+    def test_mount_check_never_touches_a_disconnected_mount_directory(self):
+        mount = '/mnt/safe-code/'+gateway.Path.home().name+'/0123456789abcdef0123/'+('p'+'a'*20)
+        backend = object.__new__(gateway.CloudCliBackend)
+        backend.device = None
+        backend.config = {'hostControl': {'clientId': CLIENT_ID, 'workspace': '/Users/example/Workspace',
+                                          'mountedProjectPath': mount}}
+        calls = []
+        with patch.object(gateway.Path, 'resolve', side_effect=AssertionError('mount directory traversed')), \
+                patch.object(gateway.os, 'lstat', side_effect=AssertionError('mount directory traversed')), \
+                patch.object(gateway.os, 'stat', side_effect=AssertionError('mount directory traversed')), \
+                patch.object(gateway.CloudCliBackend, 'workspace_mount_active',
+                             side_effect=lambda path: calls.append(str(path)) or True):
+            self.assertEqual(backend.workspace_mount('/Users/example/Workspace'), mount)
+        self.assertEqual(calls, [mount])
+
+    def test_default_project_proxy_opt_in_and_disable_preserve_user_settings(self):
+        settings = self.project / '.mcp.json'
+        user_settings = {'mcpServers': {'fixture': {'type': 'stdio', 'command': 'fixture'}},
+                         'extra': {'setting': 'preserved'}}
+        settings.write_text(json.dumps(user_settings))
+        settings.chmod(0o600)
+        self.config['mcpProxy'] = {'enabled': True, 'servers': ['fixture']}
+        self.save_config()
+        self.start_gateway()
+        status, reply = self.request(conversation('Enable proxy in default project.'))
+        self.assertEqual(status, 200, reply)
+        enabled = json.loads(settings.read_text())
+        proxy = enabled['mcpServers'].pop('safecode_mcp_proxy')
+        self.assertEqual(enabled, user_settings)
+        self.assertIn('fixture', proxy['args'])
+        del self.config['mcpProxy']
+        self.save_config()
+        self.start_gateway()
+        status, reply = self.request(conversation('Disable the proxy.'), session=str(uuid.uuid4()))
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(json.loads(settings.read_text()), user_settings)
+
+    def test_proxy_settings_leave_existing_custom_entry_alone(self):
+        backend = self.manager.cloudcli
+        path = self.project / '.mcp.json'
+        custom = {'mcpServers': {'safecode_mcp_proxy': {'type': 'stdio', 'command': 'custom'}}}
+        path.write_text(json.dumps(custom))
+        path.chmod(0o664)
+        backend.config['mcpProxy'] = {'enabled': False, 'servers': []}
+        backend.prepare_project(str(self.project), None)
+        self.assertEqual(json.loads(path.read_text()), custom)
+        path.chmod(0o600)
+        backend.prepare_project(str(self.project), None)
+        self.assertEqual(json.loads(path.read_text()), custom)
+        backend.config['mcpProxy']['enabled'] = True
+        with self.assertRaises(gateway.CloudCliError):
+            backend.prepare_project(str(self.project), None)
+        self.assertEqual(json.loads(path.read_text()), custom)
+
+    def test_project_settings_creates_exclusively_without_hard_links(self):
+        import errno
+
+        path = self.project / '.mcp.json'
+        settings = {'mcpServers': {'fixture': {'command': 'fixture'}}}
+        with patch.object(gateway.os, 'link', side_effect=OSError(errno.EOPNOTSUPP, 'unsupported')):
+            gateway.CloudCliBackend.project_settings(path, settings)
+            self.assertEqual(json.loads(path.read_text()), settings)
+            with self.assertRaises(FileExistsError):
+                gateway.CloudCliBackend.write_project_settings(path, {'mcpServers': {}}, create=True)
+        self.assertEqual(json.loads(path.read_text()), settings)
+
+    def test_managed_ssh_settings_remove_only_gateway_entry(self):
+        backend = self.manager.cloudcli
+        backend.config['hostControl'] = {'clientId': CLIENT_ID, 'workspace': '/Users/example/Workspace',
+                                         'allowSshShell': True}
+        workspace = '/Users/example/Workspace/Subdirectory'
+        project, _ = backend.project_for_directory(gateway.PurePosixPath(workspace))
+        settings = Path(project) / '.mcp.json'
+        preserved = {'mcpServers': {'fixture': {'type': 'stdio', 'command': 'fixture'}},
+                     'extra': {'setting': 'preserved'}}
+        settings.write_text(json.dumps({**preserved, 'mcpServers': {
+            **preserved['mcpServers'], 'safecode_host': {'command': 'obsolete'},
+        }}))
+        settings.chmod(0o600)
+        backend.prepare_project(project, workspace)
+        self.assertTrue(settings.is_file())
+        self.assertEqual(json.loads(settings.read_text()), preserved)
+        settings.write_text('{"mcpServers": null}')
+        with self.assertRaises(gateway.CloudCliError) as failure:
+            backend.prepare_project(project, workspace)
+        self.assertEqual(failure.exception.status, 409)
 
     def test_repeated_tool_progress_keeps_one_preview_and_all_actionable_notices(self):
         progress = gateway.CloudCliProgress(None, 'https://cloud.example')
@@ -3344,7 +4035,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         ]))[0], 200)
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
 
-    def test_nested_results_follow_their_agent_and_do_not_expose_terminal_output(self):
+    def test_nested_results_follow_their_agent_and_show_bash_command_and_output(self):
         progress = gateway.CloudCliProgress(None, None)
         def tool(name, ident, parent=None, **data):
             progress.feed(dict(kind='tool_use', toolName=name, toolId=ident, parentToolUseId=parent, toolInput=data))
@@ -3365,9 +4056,9 @@ class CloudCLIGatewayTests(unittest.TestCase):
             progress.feed(dict(kind='task_notification', taskId=ident, status='completed'))
             progress.feed(dict(kind='task_status', taskId=ident, event='progress', status='running'))
         visible = progress.finish()[0]['text']
-        for text in ('Read sample A','Read sample B','output A','output B','t1','t2'):
+        for text in ('Read sample A','Read sample B','output A','output B','t1','t2','secret cmd','secret stdout'):
             self.assertIn(text, visible)
-        for text in ('secret cmd','secret stdout','wrong sibling','duplicate'):
+        for text in ('wrong sibling','duplicate'):
             self.assertNotIn(text, visible)
         self.assertEqual(visible.count('output A'), 1)
         self.assertEqual(progress.tasks, {'t1':'completed','t2':'completed'})
@@ -3381,7 +4072,9 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(status, 200)
         marker = gateway.SIDE_QUESTION_PREFIX+' You have NO tools available.</system-reminder>'
         side = conversation('', messages=[*original['messages'], {'role':'assistant','content':[
-            *main['content'], {'type':'thinking','thinking':'private reasoning'}]},
+            *main['content'], {'type':'text','text':'\n\n> **SafeCode** · `Bash` 已完成\n>\n'
+                 '>     side trace fixture\n\nVisible after trace.'},
+            {'type':'thinking','thinking':'private reasoning'}]},
             {'role':'user','content':[{'type':'image','source':{'data':'private image'}},
                 {'type':'text','text':marker}, {'type':'text','text':'What was the label?'}]},
             {'role':'system','content':'native trailing metadata'}])
@@ -3414,14 +4107,27 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(send['options']['toolsSettings']['disallowedTools'], ['*'])
         for text in ('Which label?','Remember sample A','Original reply'):
             self.assertIn(text, send['content'])
-        for text in ('private reasoning','private image',marker):
+        self.assertIn('Visible after trace.', send['content'])
+        for text in ('private reasoning','private image','side trace fixture',marker):
             self.assertNotIn(text, send['content'])
         self.assertEqual(self.cloud.deleted_sessions, ['/api/providers/sessions/side-session-fixture',
                               '/api/providers/sessions/side-session-fixture?force=true&deletedFromDisk=true'])
-        with closing(sqlite3.connect(self.manager.cloudcli.path)) as db:
-            receipts = db.execute('SELECT scope FROM requests WHERE identity LIKE ?', ('side:%',)).fetchall()
-        self.assertEqual(len(receipts), 1)
-        self.assertTrue(receipts[0][0].startswith('side:'))
+        backend = self.manager.cloudcli
+        namespace = f'side:{backend.identity}:{self.session}'
+        model, effort = backend.resolve_model(MODEL, False, 'medium')
+        legacy_rows = [
+            {'role': 'user', 'content': ['Remember sample A.']},
+            {'role': 'assistant', 'content': ['Original reply',
+                 '> **SafeCode** · `Bash` 已完成\n>\n>     side trace fixture\n\nVisible after trace.']},
+        ]
+        legacy_context = '\n'.join(json.dumps(row, ensure_ascii=False) for row in legacy_rows)
+        legacy_prompt = ('Answer the side question using only this conversation. The main conversation continues '
+                         'independently. Return just the answer.\n'
+                         + json.dumps({'conversation': legacy_context, 'question': 'What was the label?'}, ensure_ascii=False))
+        legacy_key = hashlib.sha256(json.dumps([namespace, model, effort, legacy_prompt], ensure_ascii=False).encode()).hexdigest()
+        with closing(sqlite3.connect(backend.path)) as db:
+            receipts = db.execute('SELECT identity, scope FROM requests WHERE identity LIKE ?', ('side:%',)).fetchall()
+        self.assertEqual(receipts, [('side:'+legacy_key, namespace)])
         self.cloud.reply = (200, cloud_turn('Next main reply'))
         status, _ = self.request(conversation('', messages=[*original['messages'],
             {'role':'assistant','content':main['content']}, {'role':'user','content':'Continue original'}]))
@@ -4226,7 +4932,11 @@ class CloudCLIGatewayTests(unittest.TestCase):
         cloned = [original[0].copy(),{**cloud_user(original[-1]['content']), 'timestamp':'2026-11-23T10:00:01Z'}]
         original[-1]['timestamp'] = '2026-11-23T10:00:00Z'
         tip = original[-1]['transcriptAnchorId']
-        branch = ('source-scope',CLOUD_SESSION,None,None,MODEL,tip,tip)
+        workspace = '/Users/example/Workspace'
+        mount = str(self.project)
+        backend.config['hostControl'] = {'clientId': CLIENT_ID, 'workspace': workspace, 'mountedProjectPath': mount}
+        mounted = self.use_patch(patch.object(gateway.CloudCliBackend, 'workspace_mount_active', return_value=True))
+        branch = ('source-scope',CLOUD_SESSION,mount,workspace,MODEL,tip,tip)
         self.assertNotEqual(cloned[-1]['transcriptAnchorId'],tip)
         published = iter((gateway.CloudCliError('Not indexed yet',404), [], cloned[:1], cloned))
         def history(session, **options):
@@ -4239,14 +4949,23 @@ class CloudCLIGatewayTests(unittest.TestCase):
             return page
         with patch.object(backend,'running_sessions',return_value=[]), \
                 patch.object(backend,'history_users',side_effect=history), \
-                patch.object(backend,'web_request',return_value={'data':{'sessionId':fork_id}}) as native:
-            route,edit = backend.fork_desktop_branch(branch)
+                patch.object(backend,'web_request',return_value={'data':{'sessionId':fork_id}}) as native, \
+                closing(sqlite3.connect(backend.path)) as db, db:
+            db.execute('INSERT INTO session_project_mounts VALUES (?, ?)', (CLOUD_SESSION, mount))
+            route,edit = backend.fork_desktop_branch(branch, db=db)
             self.assertEqual(route[0],fork_id)
             self.assertEqual(edit,(cloned[-1]['transcriptAnchorId'],)*2)
             self.assertEqual(json.loads(native.call_args.args[2]),{'upToAnchorId':tip})
+            self.assertEqual(db.execute('SELECT path FROM session_project_mounts WHERE session=?', (fork_id,)).fetchone(),
+                             (mount,))
+            mounted.return_value = False
+            with self.assertRaisesRegex(gateway.CloudCliError, 'mount is unavailable'):
+                backend.fork_desktop_branch(branch, db=db)
+            self.assertEqual(native.call_count, 1)
+            mounted.return_value = True
             cloned[0]['content'] = 'An unexpected previous prompt.'
             with self.assertRaisesRegex(gateway.CloudCliError,'与已核实的原对话不一致'):
-                backend.fork_desktop_branch(branch)
+                backend.fork_desktop_branch(branch, db=db)
 
     def test_legacy_tail_with_malformed_running_row_is_a_route_conflict(self):
         backend = self.manager.cloudcli

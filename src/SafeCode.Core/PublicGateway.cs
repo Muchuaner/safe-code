@@ -270,7 +270,8 @@ public sealed partial class SshSession
         var files = new Dictionary<string, string>();
         const string api = "SafeCode.Core.PublicApi.";
         foreach (var resource in assembly.GetManifestResourceNames().Where(name => name.StartsWith(api, StringComparison.Ordinal))
-                     .Concat(["SafeCode.Core.Remote.desktop_gateway.py", "SafeCode.Core.Remote.codex_bridge.zip"]))
+                     .Concat(["SafeCode.Core.Remote.desktop_gateway.py", "SafeCode.Core.Remote.mcp_proxy.py",
+                              "SafeCode.Core.Remote.cua_proxy.py", "SafeCode.Core.Remote.codex_bridge.zip"]))
         {
             using var stream = assembly.GetManifestResourceStream(resource)
                 ?? throw new IOException("缺少 Safe Code API 安装组件。");

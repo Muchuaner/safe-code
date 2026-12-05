@@ -18,7 +18,7 @@ Safe Code 的 Claude Desktop 网关通过同一台 VPS 上的 CloudCLI 处理对
 
 创建或编辑密钥时可填写累计美元额度，留空不限额。余额等于累计额度减已用金额。请求完成后扣除实际观测用量的估算费用，余额用完则后续 Messages 请求返回 HTTP 402。一笔在余额为正时开始的请求可能使余额变为负数。提高累计额度即可补充余额。
 
-手动安装时，将本目录的 `install.sh`、`server.py`、`management.py`、`claude_usage.py`、`pricing.py`、`configure_cloudcli.py`、`host_control_mcp.py`、`device_bridge.py`、`prompt_review.py`，以及 `src/SafeCode.Core/Remote/` 中的 `desktop_gateway.py` 和 `codex_bridge.zip` 放在同一目录。将示例中的账户名、监听地址和端口替换为你的配置，再以管理员身份运行以下命令。
+手动安装时，将本目录的 `install.sh` 和全部 `.py` 文件，以及 `src/SafeCode.Core/Remote/` 中的 `desktop_gateway.py`、`mcp_proxy.py`、`cua_proxy.py` 和 `codex_bridge.zip` 放在同一目录。将示例中的账户名、监听地址和端口替换为你的配置，再以管理员身份运行以下命令。
 
 ```sh
 bash install.sh workspace 192.0.2.10 45143

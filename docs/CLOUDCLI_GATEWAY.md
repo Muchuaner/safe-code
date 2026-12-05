@@ -25,7 +25,7 @@ Claude Desktop 的系统提示、客户端工具定义、模型输出预算、�
 | 会话标题、分支名建议和连通性探测 | **已接通。** 网关本地处理 Desktop 起名与探测，普通对话的 CloudCLI 标题取首条任务开头。建议回复当前返回空结果 |
 | 模型目录、同会话切换、推理强度和 1M 上下文 | **已接通。** 自动配置的网关读取 CloudCLI 模型目录及其档位和 1M 选项，手动配置使用管理员指定的模型范围。已认证的会话切换通过 CloudCLI 聊天接口更新同一会话的模型 |
 | 思考状态、上下文压缩和截断 | CloudCLI 上报的主助手思考以原生 Messages 思考块显示，压缩和截断以文字提示 |
-| 工具执行、子代理、后台任务和工作流 | Desktop 按所属子任务显示工具返回的文字摘要，列出后台任务名称、ID、状态及参与者。Bash 只显示执行状态。后台任务提示可打开原会话，查看完整详情或单独停止一项 |
+| 工具执行、子代理、后台任务和工作流 | Desktop 按所属子任务显示工具返回的文字摘要，列出后台任务名称、ID、状态及参与者。Bash 与原生卡片一致，显示命令及输出。后台任务提示可打开原会话，查看完整详情或单独停止一项 |
 | 选择题 `AskUserQuestion` | **原生接通。** 单选、多选、自定义答案和跳过回到 CloudCLI 当前待答的执行 |
 | 权限模式 | 新会话和首次导入的网页历史默认使用 Auto。可在 Desktop 现有模式选择器切换手动、计划和接受编辑。网关也识别原生 `dontAsk`。已有会话同步时保留本机选择 |
 | 计划模式和 `ExitPlanMode` | 进入计划模式后，CloudCLI 在原会话拟定计划。支持计划预览的 Desktop 会在原生审阅面板展示正文和后续修订，用户可批准或拒绝。若本机计划已由用户编辑，保留本机内容，云端修订仍可在聊天中阅读 |
@@ -75,7 +75,7 @@ Desktop 选项卡可显示最多四个问题。MCP 表单使用最多三个字�
 
 需要 VPS 上的 CloudCLI 1.37.7 或 1.37.8。Mac 通过 SafeCode 已启用的「本机远程控制」连接到同一台 VPS。Mac 需有可用的 `/usr/bin/python3`，且 macOS 已允许该 SSH 登录账户访问所选目录。CloudCLI 用的是工作用户配置的 Claude 认证。面向用户的服务使用 Claude Console API Key 或支持的云提供商认证。[Anthropic 认证说明](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
 
-更新 VPS 网关时，把本仓库 `tools/desktop-api/` 下的安装脚本及其 Python 文件，与 `src/SafeCode.Core/Remote/` 下的 `desktop_gateway.py`、`codex_bridge.zip` 放到同一目录。已有固定工作站配置的网关，使用 [网关安装脚本](../tools/desktop-api/install.sh) 保持监听地址为 `127.0.0.1`，继续使用原 HTTPS 入口或 SSH 通道。新部署的公网直连网关可通过 Safe Code 的「公网网关」安装和授权。自动创建账户的网关使用 CloudCLI 的标准工具审批。
+更新 VPS 网关时，把本仓库 `tools/desktop-api/` 下的安装脚本及其 Python 文件，与 `src/SafeCode.Core/Remote/` 下的 `desktop_gateway.py`、`mcp_proxy.py`、`cua_proxy.py` 和 `codex_bridge.zip` 放到同一目录。已有固定工作站配置的网关，使用 [网关安装脚本](../tools/desktop-api/install.sh) 保持监听地址为 `127.0.0.1`，继续使用原 HTTPS 入口或 SSH 通道。新部署的公网直连网关可通过 Safe Code 的「公网网关」安装和授权。自动创建账户的网关使用 CloudCLI 的标准工具审批。
 
 在 Mac 启用「本机远程控制」，然后用 CloudCLI 服务的 Linux 工作账户运行配置工具。以下目录是公开示例，替换为目标 Mac 上的目录：
 
