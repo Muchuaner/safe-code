@@ -103,6 +103,18 @@ public sealed partial class SshSession
         var stats=fileServer?.TransferStats;if(stats==null)return;
         Interlocked.Add(ref previousToServer,stats.BytesToServer);Interlocked.Add(ref previousToLocal,stats.BytesToLocal);Interlocked.Add(ref previousFiles,stats.CompletedFiles);
     }
+    // P1 default-bind — UNVERIFIED: requires C# build + real VPS review before release.
+    // Ensures the bound Desktop workspace is mounted into the VPS project so native
+    // tools and project skills/CLAUDE.md operate on the user's local content.
+    // vpsTarget is the work-account alias. Persist the project path from MountResult.ManagedPaths
+    // as hostControl.mountedProjectPath in gateway config.
+    public async Task<MountResult> EnsureWorkspaceMountAsync(string localWorkspace, string vpsTarget, CancellationToken ct=default)
+    {
+        var mappings = ReadMountMappings();
+        if (!mappings.Any(m => string.Equals(m.Local, localWorkspace, StringComparison.OrdinalIgnoreCase)))
+            mappings.Add(new MountMapping(localWorkspace, vpsTarget));
+        return await ApplyMountsAsync(mappings, ct);
+    }
     private async Task MountGuardLoopAsync()
     {
         using var timer=new PeriodicTimer(MountGuardInterval);
