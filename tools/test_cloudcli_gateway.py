@@ -236,6 +236,33 @@ class ChatSocketFixture:
 
 
 class CloudCLIStreamTests(unittest.TestCase):
+    def test_acp_context_is_reported_during_the_stream(self):
+        from unittest.mock import Mock
+
+        handler = Mock(headers={'anthropic-version': gateway.ACP_COMPAT_VERSION_HEADER})
+        stream = gateway.CloudCliMessagesStream(handler, MODEL)
+        progress = gateway.CloudCliProgress(stream, None)
+        stream.text('Before compaction.')
+        budget = {'used': 367454, 'total': 1000000}
+        event = {'kind': 'status', 'text': 'token_budget', 'tokenBudget': budget}
+        progress.feed(event)
+        progress.feed(event)
+        progress.feed({**event, 'tokenBudget': {'used': 0, 'total': 0}})
+        progress.feed({**event, 'parentToolUseId': 'subagent', 'tokenBudget': {'used': 1, 'total': 100}})
+        compacted = {**budget, 'used': 11251}
+        progress.feed({**event, 'tokenBudget': compacted})
+        stream.text('After compaction.')
+
+        sent = [call.args for call in handler.send_sse.call_args_list]
+        self.assertEqual([name for name, _ in sent], [
+            'message_start', 'content_block_start', 'content_block_delta',
+            'message_delta', 'message_delta', 'content_block_delta',
+        ])
+        self.assertEqual([payload['usage']['safecode_context'] for _, payload in sent[3:5]],
+                         [budget, compacted])
+        self.assertTrue(all(payload['delta']['stop_reason'] is None for _, payload in sent[3:5]))
+        self.assertEqual(progress.context_budget, compacted)
+
     def test_native_mcp_input_is_complete_when_the_block_starts(self):
         block = {'type': 'mcp_tool_use', 'id': 'tool-fixture', 'name': 'Bash',
                  'server_name': 'CloudCLI', 'input': {'command': 'printf fixture'}}

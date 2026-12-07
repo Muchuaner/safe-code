@@ -2352,6 +2352,29 @@ class CloudCliProgress:
         if value.strip() and not self.pending:
             self.answer_boundary = True
 
+    def report_context_budget(self, budget):
+        if not isinstance(budget, dict):
+            return
+        used, total = budget.get('used'), budget.get('total')
+        if type(used) is not int or type(total) is not int or used < 0 or total <= 0:
+            return
+        budget = {k: budget[k] for k in ('used', 'total', *CLOUDCLI_USAGE_FIELDS.values())
+                  if type(budget.get(k)) is int and budget[k] >= 0}
+        turn = self.resume_turn
+        with turn.changed if turn else nullcontext():
+            if self.context_budget == budget:
+                return
+            self.context_budget = budget
+            if turn:
+                turn.changed.notify_all()
+        if self.stream is not None and not self.client_detached.is_set():
+            try:
+                self.stream.update_context_budget(budget)
+            except ConnectionAbortedError:
+                if self.on_disconnect is None:
+                    raise
+                self.on_disconnect(self.stream)
+
     def feed(self, event):
         kind = event.get('kind')
         parent = event.get('parentToolUseId')
@@ -2431,7 +2454,8 @@ class CloudCliProgress:
             self.notice(title, event.get('summary') or event.get('content'))
         elif kind == 'status':
             if event.get('text') == 'token_budget':
-                self.context_budget = event.get('tokenBudget')
+                if not event.get('parentToolUseId'):
+                    self.report_context_budget(event.get('tokenBudget'))
             else:
                 self.notice('CloudCLI 状态', event.get('text') or event.get('content') or event.get('status'))
         elif isinstance(kind, str) and kind not in ('complete', 'session_created', 'stream_delta', 'stream_end'):
@@ -2591,7 +2615,7 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
         if possible_error is not None and kind == 'stream_delta' and not event.get('parentToolUseId'):
             progress.feed(possible_error)
             possible_error = None
-        if kind == 'status' and event.get('text') == 'token_budget':
+        if kind == 'status' and event.get('text') == 'token_budget' and not event.get('parentToolUseId'):
             budget = event.get('tokenBudget')
             if isinstance(budget, dict):
                 usage.update({dst: budget[src] for dst, src in CLOUDCLI_USAGE_FIELDS.items()
@@ -3145,6 +3169,7 @@ class ActiveCloudCliTurn:
         try:
             if receipt is not None:
                 stream.text(receipt.reply['content'][0]['text'])
+            last_budget = None
             while not stream.disconnected():
                 with self.changed:
                     if self.error is not None:
@@ -3159,9 +3184,10 @@ class ActiveCloudCliTurn:
                             offset = 0
                         index, offset = self.cursor()
                     response = self.response
+                    budget = self.progress.context_budget if getattr(stream, 'acp_context', False) is True else None
                     if response is None and self.finished.is_set():
                         raise CloudCliError('原任务已结束，网关没有收到可恢复的结果。', 409)
-                    if response is None and not any(value for _, value, _ in chunks):
+                    if response is None and budget == last_budget and not any(value for _, value, _ in chunks):
                         self.changed.wait(1)
                 for kind, value, separate in chunks:
                     if isinstance(value, dict):
@@ -3170,6 +3196,9 @@ class ActiveCloudCliTurn:
                         stream.write(kind, value, separate=True)
                     else:
                         stream.write(kind, value)
+                if budget is not None and budget != last_budget:
+                    stream.update_context_budget(budget)
+                    last_budget = budget
                 with self.changed:
                     if self.reader is stream:
                         self.reader_cursor = (index, offset)
@@ -4866,9 +4895,19 @@ class CloudCliBackend:
         except StopIteration as complete:
             session, content, usage = complete.value
             result = self.result(data['model'], stream, content, usage, 'end_turn')
-            if progress.native_activity and isinstance(progress.context_budget, dict):
-                result['_safecode_context'] = {k: v for k, v in progress.context_budget.items()
-                                               if type(v) is int and v >= 0}
+            if progress.stream is not None and progress.stream.acp_context and progress.context_budget is None:
+                # Some CloudCLI runs expose usage only in the session history response.
+                try:
+                    history = self.web_request('GET', f'/api/providers/sessions/{session}/messages?limit=1&offset=0',
+                                               timeout=2, response_limit=CLOUDCLI_HISTORY_LIMIT)
+                except CloudCliError:
+                    pass
+                else:
+                    snapshot = history.get('data') if isinstance(history, dict) else None
+                    if isinstance(snapshot, dict):
+                        progress.report_context_budget(snapshot.get('tokenUsage'))
+            if progress.native_activity and progress.context_budget is not None:
+                result['_safecode_context'] = progress.context_budget
         else:
             content = progress.take_content()+[question.block]
             result = self.result(data['model'], stream, content, dict.fromkeys(CLOUDCLI_USAGE_FIELDS, 0), 'tool_use')
@@ -6891,7 +6930,8 @@ class CloudCliMessagesStream:
         headers = getattr(handler, 'headers', {})
         turn_id = headers.get(DESKTOP_TURN_HEADER, '')
         self.desktop_turn_id = turn_id if isinstance(turn_id, str) and re.fullmatch(r'[0-9a-f]{32}', turn_id) else None
-        self.native_activity = (headers.get('anthropic-version') == ACP_COMPAT_VERSION_HEADER or
+        self.acp_context = headers.get('anthropic-version') == ACP_COMPAT_VERSION_HEADER
+        self.native_activity = (self.acp_context or
                                 self.desktop_turn_id is not None and
                                 headers.get('X-SafeCode-Client') == 'safecode-desktop' and
                                 headers.get('anthropic-version') == '2023-06-01')
@@ -6952,6 +6992,20 @@ class CloudCliMessagesStream:
 
     def thinking(self, part):
         self.write('thinking', part)
+
+    def update_context_budget(self, budget):
+        if not self.send_events or not self.acp_context:
+            return
+        with self.wire_lock:
+            try:
+                self.start_message()
+                self.handler.send_sse('message_delta', {
+                    'type': 'message_delta', 'delta': {'stop_reason': None, 'stop_sequence': None},
+                    'usage': {'output_tokens': 0, 'safecode_context': budget},
+                })
+                self.last_output = time.monotonic()
+            except OSError as error:
+                raise ConnectionAbortedError from error
 
     def block(self, block):
         if not self.send_events:
