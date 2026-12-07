@@ -4731,7 +4731,12 @@ class CloudCLIGatewayTests(unittest.TestCase):
         turn = conversation('Initial default mode.')
         with patch.object(gateway, 'cloudcli_websocket', return_value=(
                 lambda *args, **kwargs: ChatSocketFixture(sent.append, events), OSError)):
-            for selected in (None, 'default', 'plan', 'acceptEdits', 'dontAsk', 'auto'):
+            with self.assertRaises(gateway.CloudCliError) as denied:
+                manager.run(turn, session_header=scope, permission_mode='bypassPermissions')
+            self.assertEqual(denied.exception.status, 403)
+            self.assertEqual(sent, [])
+            manager.cloudcli.full_access_allowed = True
+            for selected in (None, 'default', 'bypassPermissions', 'plan', 'acceptEdits', 'dontAsk', 'auto'):
                 reply = manager.run(turn, session_header=scope, permission_mode=selected)
                 self.assertEqual(sent[-1]['options']['permissionMode'], selected or 'auto')
                 turn['messages'].extend([{'role': 'assistant', 'content': reply['content']},
@@ -4746,7 +4751,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             with self.assertRaises(gateway.CloudCliError) as invalid:
                 manager.run(turn, session_header=scope)
             self.assertEqual(invalid.exception.status, 400)
-            self.assertEqual(len(sent), 6)
+            self.assertEqual(len(sent), 7)
             del turn['safeguards']
             with self.assertRaises(gateway.CloudCliError) as missing:
                 manager.run(turn, session_header=scope, permission_mode='native')
@@ -4755,7 +4760,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             probe = {'model':turn['model'], 'max_tokens':1, 'messages':[{'role':'user','content':'.'}]}
             for mode in ('native','plan'):
                 self.assertEqual(manager.run(probe, session_header=scope, permission_mode=mode)['content'][0]['text'], 'OK')
-            self.assertEqual(len(sent), 6)
+            self.assertEqual(len(sent), 7)
             turn['safeguards'] = [{'type':'dangerous_tool_use','classifier_context':{'v':1,'permission_mode':'auto'}}]
             manager.run(turn, session_header=scope, permission_mode='native')
             self.assertEqual(sent[-1]['options']['permissionMode'], 'auto')
@@ -4775,7 +4780,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     manager.run(request, session_header=session)
                 self.assertEqual((failure.exception.status, failure.exception.error_type), (400, 'invalid_request_error'))
                 self.assertIn('补录 CloudCLI 网页授权', str(failure.exception))
-            for mode in ('default','acceptEdits','dontAsk','plan'):
+            manager.cloudcli.full_access_allowed = True
+            for mode in ('default','acceptEdits','dontAsk','plan','bypassPermissions'):
                 with self.assertRaises(gateway.CloudCliError) as failure:
                     manager.run(payload, session_header=uuid.uuid4().hex, permission_mode=mode)
                 self.assertEqual(failure.exception.status, 400)

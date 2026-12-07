@@ -239,6 +239,57 @@ class SafeCodeApiTest(unittest.TestCase):
         handler.check_model.assert_called_once_with(payload['model'])
         queue.slot.assert_not_called()
 
+    def test_acp_permission_modes_are_scoped_to_each_message(self):
+        calls = []
+        def resume(data, *, session_header, permission_mode, **options):
+            calls.append((session_header, permission_mode))
+            return {'content': []}
+
+        def send(scope, route, query, *, version=server.ACP_VERSION, native=None):
+            handler = object.__new__(server.PublicHandler)
+            handler.path = '/v1/cloudcli/messages/' + route + '?beta=true' + query
+            handler.headers = {'anthropic-version': version}
+            handler.platform = 'windows'
+            handler.server = SimpleNamespace(registry=self.registry, account=lambda *args, **kw:
+                SimpleNamespace(cloudcli=SimpleNamespace(resume_active=resume)))
+            body = {'model': 'fixture'}
+            if native:
+                body['safeguards'] = [{'type': 'dangerous_tool_use',
+                                       'classifier_context': {'v': 1, 'permission_mode': native}}]
+            def admitted():
+                self.assertEqual(handler.path.partition('?')[0], '/v1/messages')
+                handler.digest = self.digests[0]
+                handler.execute_message(body, session_header=scope)
+            handler.handle_public = admitted
+            handler.request_diagnostic = lambda *args: nullcontext()
+            handler.do_POST()
+
+        first, second = (str(server.uuid.uuid4()) for _ in range(2))
+        def switch(scope, modes):
+            for mode in modes:
+                send(scope, 'native', '&safecode_acp_mode=' + mode)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(switch, first, ('bypassPermissions', 'default', 'plan'))
+            b = pool.submit(switch, second, ('plan', 'acceptEdits', 'dontAsk'))
+            a.result()
+            b.result()
+        self.assertEqual([mode for scope, mode in calls if scope == first], ['bypassPermissions', 'default', 'plan'])
+        self.assertEqual([mode for scope, mode in calls if scope == second], ['plan', 'acceptEdits', 'dontAsk'])
+        send(first, 'native', '')
+        self.assertEqual(calls[-1], (first, 'default'))
+        for scope, route, query, version, native, status in (
+                (None, 'native', 'default', server.ACP_VERSION, None, 400),
+                (first, 'native', '', server.ACP_VERSION, None, 400),
+                (first, 'native', 'unknown', server.ACP_VERSION, None, 400),
+                (first, 'native', 'default&safecode_acp_mode=default', server.ACP_VERSION, None, 400),
+                (first, 'native', 'default', '2023-06-01', None, 400),
+                (first, 'plan', 'bypassPermissions', server.ACP_VERSION, None, 409),
+                (first, 'native', 'bypassPermissions', server.ACP_VERSION, 'plan', 409)):
+            with self.subTest(route=route, query=query, status=status), self.assertRaises(GatewayError) as failure:
+                send(scope, route, '&safecode_acp_mode=' + query, version=version, native=native)
+            self.assertEqual(failure.exception.status, status)
+        self.assertEqual(len(calls), 7)
+
     def test_developer_policy_is_disabled_by_default_and_clears_raw_on_disable(self):
         first, second, _ = self.digests
         self.assertEqual(self.registry.desktop_policy(first), (False, False))
