@@ -236,6 +236,49 @@ class ChatSocketFixture:
 
 
 class CloudCLIStreamTests(unittest.TestCase):
+    def test_native_mcp_input_is_complete_when_the_block_starts(self):
+        block = {'type': 'mcp_tool_use', 'id': 'tool-fixture', 'name': 'Bash',
+                 'server_name': 'CloudCLI', 'input': {'command': 'printf fixture'}}
+        events = list(gateway.sse_content_block(block, 2))
+        self.assertEqual([name for name, _ in events], ['content_block_start', 'content_block_stop'])
+        self.assertEqual(events[0][1]['content_block'], block)
+        self.assertTrue(all(payload['index'] == 2 for _, payload in events))
+
+        ordinary = {**block, 'type': 'tool_use'}
+        events = list(gateway.sse_content_block(ordinary, 3))
+        self.assertEqual(events[0][1]['content_block']['input'], {})
+        self.assertEqual(json.loads(events[1][1]['delta']['partial_json']), block['input'])
+
+    def test_native_background_command_failure_is_reported_once(self):
+        for order in ('result_first', 'notification_first', 'distinct_task', 'missing_result'):
+            with self.subTest(order=order):
+                progress = gateway.CloudCliProgress(None, None)
+                progress.native_activity = True
+                progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'command',
+                               'toolInput': {'command': 'exit 7', 'description': 'Run fixture'}})
+                result = {'kind': 'tool_result', 'toolId': 'command', 'isError': True,
+                          'content': 'Exit code 7\nfixture stderr'}
+                notification = {'kind': 'task_notification', 'status': 'failed', 'taskId': 'background',
+                                'description': 'Other task' if order == 'distinct_task' else 'Run fixture'}
+                if order == 'result_first':
+                    progress.feed(result)
+                progress.feed(notification)
+                if order in ('notification_first', 'distinct_task'):
+                    progress.feed(result)
+                progress.feed({'kind': 'text', 'role': 'assistant', 'content': '## Answer\n\nSecond paragraph.'})
+                parts = progress.finish()
+                text = ''.join(p['text'] for p in parts if p['type'] == 'text')
+                self.assertIn('## Answer\n\nSecond paragraph.', text)
+                self.assertNotIn('fixture stderr', text)
+                self.assertNotIn('项操作未成功', text)
+                self.assertEqual(text.count('后台任务失败'), int(order in ('distinct_task', 'missing_result')))
+                if order != 'missing_result':
+                    call, = [p for p in parts if p['type'] == 'mcp_tool_use']
+                    reply, = [p for p in parts if p['type'] == 'mcp_tool_result']
+                    self.assertEqual(call['id'], reply['tool_use_id'])
+                    self.assertIs(reply['is_error'], True)
+                    self.assertEqual(reply['content'], [{'type': 'text', 'text': result['content']}])
+
     def test_answer_translation_collects_native_text_without_changing_permission_notices(self):
         from unittest.mock import Mock
 

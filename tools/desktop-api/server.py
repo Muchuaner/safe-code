@@ -28,8 +28,8 @@ from urllib.parse import urlsplit
 
 from claude_usage import read_subscription
 from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, gateway_error_text, load_cloudcli_config, binding_directory
-from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
-                             DESKTOP_PERMISSION_MODES, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
+from desktop_gateway import (ACP_COMPAT_VERSION_HEADER, CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
+                             DESKTOP_PERMISSION_MODES, desktop_permission_mode, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent, sdk_resume_history)
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
                            paired_device, listed_devices, pairing_lock, read_json, device_service_problem)
 from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, premium_notice, read_admin_line, send_admin
@@ -42,7 +42,7 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 94
+GATEWAY_REVISION = 95
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -637,13 +637,29 @@ class PublicHandler(Handler):
                 'stop_reason': 'end_turn', 'stop_sequence': None,
                 'usage': {'input_tokens': 0, 'output_tokens': 0}}
 
+    def authorize_active_turn(self, model):
+        self.verify_admitted_device()
+        self.check_model(model)
+        if self.server.registry.balance_exhausted(self.digest):
+            raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
+
+    def execute_acp_steer(self, data, session_header):
+        manager = self.server.account(self.digest, self.platform, self.device, create=False)
+        if manager is None or manager.cloudcli is None:
+            return False
+        return manager.cloudcli.steer_acp(manager, data, session_header, authorize=self.authorize_active_turn)
+
     def execute_message(self, data, **options):
         if not isinstance(data,dict):
             raise GatewayError('消息请求格式无效。',400)
         if getattr(self, 'desktop_permission', None) is not None:
             if not options.get('session_header'):
                 raise GatewayError('切换权限模式时需要提供桌面会话 ID。', 400)
-            options['permission_mode'] = self.desktop_permission
+            permission = self.desktop_permission
+            if (permission == 'native' and self.headers.get('anthropic-version') == ACP_COMPAT_VERSION_HEADER
+                    and desktop_permission_mode(data, permission) is None):
+                permission = 'default'
+            options['permission_mode'] = permission
         requested = data.get('model')
         model = requested if isinstance(requested, str) and CLOUDCLI_MODEL_ID.fullmatch(requested) else 'unknown'
         enqueued = time.monotonic()
@@ -655,19 +671,22 @@ class PublicHandler(Handler):
             if self.server.registry.balance_exhausted(self.digest):
                 raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
             manager = self.server.account(self.digest, self.platform, self.device, create=False)
+            replay_only = sdk_resume_history(data) is not None
+            if manager is None and stream is not None and replay_only:
+                self.verify_admitted_device()
+                manager = self.manager
             if manager is not None and manager.cloudcli is not None and desktop_side_question(data) is None:
-                def authorize_resume(resolved_model):
-                    self.verify_admitted_device()
-                    self.check_model(resolved_model)
-                    if self.server.registry.balance_exhausted(self.digest):
-                        raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
-                resumed = manager.cloudcli.resume_active(data, authorize=authorize_resume, **options)
+                resumed = manager.cloudcli.resume_active(data, authorize=self.authorize_active_turn, **options)
                 if resumed is not None:
                     return resumed
-                steered = manager.cloudcli.steer_active(manager, data, authorize=authorize_resume, **options)
+                if replay_only:
+                    raise CloudCliError('No verified CloudCLI turn to resume', 409)
+                steered = manager.cloudcli.steer_active(manager, data, authorize=self.authorize_active_turn, **options)
                 if steered is not None:
                     return steered
                 manager.cloudcli.request_previous_stop(data, options.get('session_header'))
+            if replay_only:
+                raise CloudCliError('No verified CloudCLI turn to resume', 409)
             with self.server.queue.slot(self.digest, lambda: peer_disconnected(self.connection),
                                         on_wait=stream.queue_ping if stream is not None else None):
                 self.verify_admitted_device()
