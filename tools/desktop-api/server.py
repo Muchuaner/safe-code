@@ -24,12 +24,12 @@ import threading
 import time
 import uuid
 from http.server import ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from claude_usage import read_subscription
 from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, gateway_error_text, load_cloudcli_config, binding_directory
 from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
-                             DESKTOP_PERMISSION_MODES, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
+                             DESKTOP_PERMISSION_MODES, desktop_permission_mode, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
                            paired_device, listed_devices, pairing_lock, read_json, device_service_problem)
 from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, premium_notice, read_admin_line, send_admin
@@ -42,7 +42,8 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 94
+GATEWAY_REVISION = 95
+ACP_VERSION = '2023-06-01; safecode-acp'
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -450,6 +451,7 @@ class PublicHandler(Handler):
         self.device = None
         # Older gateways reject these paths before dispatch instead of running a manual turn in Auto.
         path, separator, query = self.path.partition('?')
+        self.acp_modes = parse_qs(query, keep_blank_values=True).get('safecode_acp_mode')
         mode = path.removeprefix('/v1/cloudcli/messages/')
         self.desktop_permission = mode if path.startswith('/v1/cloudcli/messages/') and (mode in DESKTOP_PERMISSION_MODES or mode == 'native') else None
         if self.desktop_permission is not None:
@@ -640,10 +642,20 @@ class PublicHandler(Handler):
     def execute_message(self, data, **options):
         if not isinstance(data,dict):
             raise GatewayError('消息请求格式无效。',400)
-        if getattr(self, 'desktop_permission', None) is not None:
+        permission = getattr(self, 'desktop_permission', None)
+        acp = getattr(self, 'acp_modes', None)
+        if acp is not None:
+            if len(acp) != 1 or acp[0] not in DESKTOP_PERMISSION_MODES or self.headers.get('anthropic-version') != ACP_VERSION:
+                raise GatewayError('无效的 ACP 会话权限模式。', 400)
+            if permission not in (None, 'native', acp[0]):
+                raise CloudCliError('ACP 与桌面会话权限模式冲突。', 409, route_reason='permission_mode_mismatch')
+            permission = desktop_permission_mode(data, acp[0])
+        elif permission == 'native' and self.headers.get('anthropic-version') == ACP_VERSION:
+            permission = desktop_permission_mode(data, permission) or 'default'
+        if permission is not None:
             if not options.get('session_header'):
                 raise GatewayError('切换权限模式时需要提供桌面会话 ID。', 400)
-            options['permission_mode'] = self.desktop_permission
+            options['permission_mode'] = permission
         requested = data.get('model')
         model = requested if isinstance(requested, str) and CLOUDCLI_MODEL_ID.fullmatch(requested) else 'unknown'
         enqueued = time.monotonic()
@@ -852,6 +864,7 @@ class PublicServer(ThreadingHTTPServer):
                 m.account_footer = lambda model, usage: self.account_footer(digest, model, usage)
                 if m.cloudcli:
                     m.cloudcli.parallel = True
+                    m.cloudcli.full_access_allowed = digest in m.cloudcli.config.get('fullAccessKeyIds', ())
 
                     def attach_usage(meter):
                         meters = getattr(m.accounting, 'live_usage', None)

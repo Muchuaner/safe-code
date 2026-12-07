@@ -352,6 +352,8 @@ def configure(args, home, config_path):
     if not isinstance(key, str) or not re.fullmatch(r'[\x21-\x7e]{16,512}', key):
         raise ValueError('请填写在 CloudCLI 设置中生成的 API Key。')
     config = {'apiKey': key, 'port': args.port, 'projectPath': str(project), 'models': models, 'hostControl': target}
+    if 'fullAccessKeyIds' in old_config:
+        config['fullAccessKeyIds'] = old_config['fullAccessKeyIds']
     if origin:
         config['webOrigin'] = origin
     extended = args.long_context_models

@@ -417,9 +417,14 @@ def cloudcli_config(value):
     if type(tool_approvals) is not bool or (tool_approvals and questions is None):
         raise ValueError('桌面工具审批需要已验证身份的 CloudCLI 连接。')
     extended_context = cloudcli_extended_context(value.get('extendedContextModels', []), models)
+    full_access_keys = value.get('fullAccessKeyIds', [])
+    if not isinstance(full_access_keys, list) or not all(
+            isinstance(key, str) and re.fullmatch(r'[0-9a-f]{64}', key) for key in full_access_keys):
+        raise ValueError('完全访问需要有效的网关 Key ID。')
     return {'port': port, 'apiKey': api_key, 'projectPath': str(Path(project).resolve()), 'models': models,
             'hostControl': host, 'webOrigin': cloudcli_web_origin(value.get('webOrigin')), 'desktopQuestions': questions,
-            'extendedContextModels': extended_context, 'desktopToolApprovals': tool_approvals}
+            'extendedContextModels': extended_context, 'desktopToolApprovals': tool_approvals,
+            'fullAccessKeyIds': full_access_keys}
 
 
 def cloudcli_requires_loopback(config):
@@ -715,7 +720,7 @@ def conversation_scope(data, header=None):
     return body_id or header_id or ''
 
 
-DESKTOP_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'auto', 'dontAsk')
+DESKTOP_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions')
 
 
 def desktop_permission_mode(data, selected=None):
@@ -725,6 +730,8 @@ def desktop_permission_mode(data, selected=None):
     safeguards = data.get('safeguards')
     contexts = [item.get('classifier_context') for item in safeguards
                 if isinstance(item, dict) and item.get('type') == 'dangerous_tool_use'] if isinstance(safeguards, list) else []
+    if selected == 'bypassPermissions' and len(contexts) > 1:
+        raise CloudCliError('请求中包含多个权限模式信号。', 409, route_reason='permission_mode_mismatch')
     if len(contexts) == 1 and isinstance(contexts[0], dict):
         context = contexts[0]
         if type(context.get('v')) is int and context['v'] == 1:
@@ -2958,6 +2965,7 @@ class CloudCliBackend:
         self.device = device
         self.project_bindings = None
         self.desktop_policy = None
+        self.full_access_allowed = False
         self.desktop_key = None
         self.desktop_key_note = None
         self.portable_sources = None
@@ -5270,6 +5278,12 @@ class CloudCliBackend:
             with turn.changed:
                 turn.changed.notify_all()
 
+    def checked_permission_mode(self, data, selected):
+        mode = desktop_permission_mode(data, selected)
+        if mode == 'bypassPermissions' and not self.full_access_allowed:
+            raise CloudCliError('管理员尚未为此 Key 启用完全访问。', 403)
+        return mode
+
     def resume_active(self, data, *, session_header=None, stream=None, context_1m=False, authorize=None, permission_mode=None, **_):
         if stream is None or not isinstance(data, dict):
             return None
@@ -5285,7 +5299,7 @@ class CloudCliBackend:
             return None
         if turn.fingerprint != desktop_retry_fingerprint(data, context_1m):
             return None
-        mode = desktop_permission_mode(data, permission_mode)
+        mode = self.checked_permission_mode(data, permission_mode)
         if mode is not None and mode != turn.progress.permission_mode:
             raise CloudCliError('原任务仍以之前的权限模式运行。请先结束原任务，再使用新模式发送。', 409,
                                 route_reason='permission_mode_in_flight')
@@ -5375,7 +5389,7 @@ class CloudCliBackend:
                     for receipt in turn.steers.values() if receipt is not None)
                 if not verified:
                     return None
-                mode = desktop_permission_mode(data, permission_mode)
+                mode = self.checked_permission_mode(data, permission_mode)
                 if (mode is None and permission_mode == 'native') or (mode is not None and mode != progress.permission_mode):
                     raise CloudCliError('原任务仍以之前的权限模式运行。请先结束原任务，再使用新模式发送。', 409,
                                         route_reason='permission_mode_in_flight')
@@ -5530,7 +5544,7 @@ class CloudCliBackend:
                 attachments.append(cloudcli_attachment(part, len(attachments)+1))
             else:
                 raise CloudCliError('CloudCLI 不支持此桌面消息内容类型。', 400)
-        desktop_mode = desktop_permission_mode(data, permission_mode)
+        desktop_mode = self.checked_permission_mode(data, permission_mode)
         if any(PLAN_MODE_REMINDER.search(text) for text in texts):
             desktop_mode = 'plan'
         plan_mode = desktop_mode == 'plan'
@@ -5702,7 +5716,7 @@ class CloudCliBackend:
                     return json.loads(prior[0])
                 if desktop_mode == 'auto' and not web_account:
                     raise CloudCliError('此网关尚未配置 Auto 权限检查所需的 CloudCLI 网页授权。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
-                if desktop_mode in ('default', 'acceptEdits', 'dontAsk') and not web_account:
+                if desktop_mode in ('default', 'acceptEdits', 'dontAsk', 'bypassPermissions') and not web_account:
                     raise CloudCliError('此权限模式需要 CloudCLI 网页授权。请让管理员在「网关设置」中补录授权，再回到原会话重试。', 400)
                 compact_context = desktop_compact_context(messages[:-1]) if scope else None
                 saved = None

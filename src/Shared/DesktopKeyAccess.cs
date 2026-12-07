@@ -478,6 +478,12 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
         Guid? desktopSession = null;
         string? selected = null;
+        var acpModeRequested = path == "/v1/messages" && ctx.Request.Query.ContainsKey("safecode_acp_mode");
+        if (acpModeRequested && !Guid.TryParse(ctx.Request.Headers["x-claude-code-session-id"].ToString(), out _))
+        {
+            await RelayError(ctx,400,"invalid_request_error","invalid_acp_mode","ACP 权限模式需要有效的会话 ID。");
+            return;
+        }
         if (path == "/v1/messages" && Guid.TryParse(ctx.Request.Headers["x-claude-code-session-id"].ToString(),out var session))
         {
             desktopSession=session;
@@ -488,7 +494,22 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     "暂时读不到这条桌面会话的权限模式，请确认当前模式后重试。");
                 return;
             }
-            if (selected is not (null or "auto" or "default" or "plan" or "acceptEdits" or "dontAsk"))
+            if (ctx.Request.Query.TryGetValue("safecode_acp_mode", out var acp))
+            {
+                if (ctx.Request.Headers["anthropic-version"] != "2023-06-01; safecode-acp" ||
+                    acp.Count != 1 || string.IsNullOrEmpty(acp[0]))
+                {
+                    await RelayError(ctx,400,"invalid_request_error","invalid_acp_mode","无效的 ACP 会话权限模式。");
+                    return;
+                }
+                if (selected != null && selected != acp[0])
+                {
+                    await RelayError(ctx,409,"invalid_request_error","permission_mode_mismatch","ACP 与桌面会话权限模式冲突。");
+                    return;
+                }
+                selected = acp[0];
+            }
+            if (selected is not (null or "auto" or "default" or "plan" or "acceptEdits" or "dontAsk" or "bypassPermissions"))
             {
                 await RelayError(ctx,400,"invalid_request_error","unsupported_permission_mode",
                     "网关不支持当前权限模式，请在这条会话中选择受支持的权限模式。");
@@ -496,7 +517,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             }
         }
         // Older gateways reject the explicit mode path before they can dispatch a turn in Auto.
-        var scopedMode = desktopSession.HasValue && selected != "auto";
+        var scopedMode = desktopSession.HasValue && (selected != "auto" || acpModeRequested);
         var remotePath = "/v1/cloudcli"+path[3..]+(scopedMode ? "/"+(selected ?? "native") : "");
         using var req=new HttpRequestMessage(new HttpMethod(ctx.Request.Method),remotePath+ctx.Request.QueryString.Value);
         var planReview = selected == "plan" && desktopSession is Guid planSession

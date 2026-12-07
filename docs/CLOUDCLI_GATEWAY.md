@@ -59,6 +59,10 @@ Claude Desktop 的系统提示、客户端工具定义、模型输出预算、�
 
 桌面会话使用 CloudCLI 已认证的聊天接口。手动模式沿用原生工具审批规则，接受编辑模式允许工作目录内符合规则的编辑，`dontAsk` 会拒绝原本需要弹窗确认的操作。Auto 继续使用 Claude Code 的原生安全检查。桌面端和网关都需要更新才能传递只有本机知道的模式选择。遇到版本过旧或无法确认选择时，客户端会给出提示。SafeCode 利用 CloudCLI 的已认证控制通道提交选择、计划确认及停止指令。审批需要和同一轮里的待处理请求匹配，附件保存在 CloudCLI 的上传目录。
 
+「完全访问」对应 CloudCLI 的 `bypassPermissions`，会自动批准通常需要确认的工具调用。管理员可在工作账户的 `~/.config/safe-code/cloudcli-gateway.json` 中将允许使用此模式的网关 Key ID 加入 `fullAccessKeyIds` 数组，保存后重启网关。每项是网关管理返回的 64 位十六进制 Key ID。该列表默认为空，仍需 CloudCLI 网页授权和已配对的设备。
+
+使用 Agent Client Protocol（ACP）的适配器可在每次 `POST /v1/messages` 时通过查询参数 `safecode_acp_mode` 传递当前会话的选择，同时发送 `x-claude-code-session-id` 和 `anthropic-version: 2023-06-01; safecode-acp`。这允许两个会话独立切换模式。与桌面记录或原生请求中的权限模式冲突时，网关或本机转发器会返回 HTTP 409。
+
 在 SafeCode 点击「打开 Claude Desktop」时，客户端会核对当前接入配置，并通过本机转发器查询网关的模型目录。若 Claude 早于本次接入启动，请完全退出后再打开。Windows 支持已注册的 Claude 应用和带 Anthropic 签名的独立桌面程序，macOS 按应用标识启动。未找到应用时会打开[Claude Desktop 官方下载页](https://claude.com/download)，安装后可以回到 SafeCode 重试。
 
 Desktop 断线后，网关会继续接收这一轮的结果。重新连接时，如果任务仍在运行，请等待或在 CloudCLI 中停止它。完成后，在原对话重试可以取回同一模型与推理强度的结果。截图、附件、计划模式和从 Desktop 提交停止指令需要管理员先连接已有的 CloudCLI 网页账户，配置方法见下文。
