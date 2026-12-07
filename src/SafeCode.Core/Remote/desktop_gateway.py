@@ -183,12 +183,6 @@ DESKTOP_STOP_PATH = '/v1/cloudcli/desktop-stop'
 ACP_STEER_QUERY = 'safecode_acp=steer'
 ACP_STEER_MAX_BYTES = 256 * 1024
 ACP_COMPAT_VERSION_HEADER = '2023-06-01; safecode-acp'
-DESKTOP_REPLY_FORMAT = (
-    'This client renders Markdown. For explanatory replies, separate paragraphs, headings, lists and tables '
-    'with blank lines. Write mathematical notation as LaTeX inside $...$ inline or $$ on separate lines '
-    'for display equations, including subscripts and fractions. Keep code and literal output verbatim. '
-    'Follow any output format the user explicitly requests.'
-)
 SDK_STREAM_RESUME = (
     'Your response above was cut off mid-stream. Resume directly from where it stops '
     '\u2014 no apology, no recap. If none of it survived, answer the request from the start.'
@@ -6333,8 +6327,6 @@ class CloudCliBackend:
                 if attachments and not raw:
                     payload['message'] += ('\n\nRead the files uploaded with this message through the CloudCLI attachments. '
                                            'Local paths identify the original files. Use the authorized device to access local project files.')
-                if getattr(stream, 'native_activity', False) is True and not raw:
-                    payload['message'] += '\n\n'+DESKTOP_REPLY_FORMAT
                 label = desktop_session_label(data.get('_safeCodeLabels'), messages, scope or identity)
                 base_message = payload['message']
                 recovery_note = '已从当前窗口的历史记录恢复，在新的 CloudCLI 会话中继续'
