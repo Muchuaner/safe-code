@@ -8,6 +8,7 @@
 | 启用网关，签发、分享或撤销 Key | [Safe Code API 网关](../tools/desktop-api/README.md) |
 | 在 Claude Desktop 中续聊或分叉，管理网页账号与设备权限 | [Claude Desktop 与 CloudCLI](CLOUDCLI_GATEWAY.md) |
 | 配置网关的提示词审查 | [提示词审查](PROMPT_REVIEW.md) |
+| 给服务器上的 Claude Code 安装可选 Skill（如视频配音效） | [可选 Skills](../skills/README.md) |
 | 检查更新、选择安装包及核对下载 | [在线更新](UPDATES.md) |
 | 报告问题、了解诊断数据或查阅反馈进度 | [诊断与反馈](DIAGNOSTICS.md) · [GitHub Issues](https://github.com/Muchuaner/safe-code/issues) |
 
