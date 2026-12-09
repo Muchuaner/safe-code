@@ -3918,9 +3918,21 @@ class CloudCliBackend:
     @staticmethod
     def ssh_workspace_instruction(target, system, workspace, command):
         machine = f"The user's computer is {target} (`{system}`)."
+        # Clients such as T3 Code preview a local file only from a Markdown link to its path.
+        example = 'D:/Videos/clip.mp4' if system == 'Windows' else '/Users/name/Movies/clip.mp4'
+        media = (
+            "\n\nWhen your reply delivers an image or video file, show it as a Markdown image on its own line: "
+            f"`![clip.mp4](<{example}>)`. Use the file name as the caption and the file's absolute path on "
+            "that computer inside angle brackets"
+            + (", written with forward slashes" if system == 'Windows' else "")
+            + ". Link any other delivered file the same way without the leading `!`. "
+            "Do not give only a plain path or a folder to open. Link only files that exist on that computer; "
+            "copy a file created on this server there first."
+        )
         if workspace is None:
             return (f"{machine} Use `{command}` to run tasks on that computer. "
-                    "Use the directory the user specifies. Ask for its path only if the task requires it.")
+                    "Use the directory the user specifies. Ask for its path only if the task requires it."
+                    + media)
         return (
             f"{machine} The working directory is `{workspace}`. "
             'Treat it as the project root when the user refers to "here", "this project", or "my computer".\n\n'
@@ -3931,6 +3943,7 @@ class CloudCliBackend:
             "on that computer.\n\n"
             "If an operation fails, check the error and continue if you can resolve it with the permissions "
             "already granted. Ask the user only when you need information or confirmation."
+            + media
         )
 
     def host_instruction(self, project, workspace):
