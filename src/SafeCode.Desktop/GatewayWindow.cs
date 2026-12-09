@@ -27,8 +27,9 @@ internal sealed class GatewayWindow : Window
         UseLayoutRounding = SnapsToDevicePixels = true;
         Width = Math.Min(1180, SystemParameters.WorkArea.Width);
         Height = Math.Min(760, Math.Min(SystemParameters.WorkArea.Height, Width * 0.72));
-        MinWidth = Math.Min(740, Width);
-        MinHeight = Math.Min(420, Height);
+        // Below this the header controls crowd and the key list drops out of view.
+        MinWidth = Math.Min(800, Width);
+        MinHeight = Math.Min(560, Height);
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         ResizeMode = ResizeMode.CanResize;
         ShowInTaskbar = false;

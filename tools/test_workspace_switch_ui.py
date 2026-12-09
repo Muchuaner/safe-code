@@ -179,10 +179,11 @@ def check_api_shortcuts(page, platform, capture):
 
 
 def check_workspace_layout(page, platform, widths):
-    """Sidebar layout: server and network cards share one label and value column, the
-    resource meters line up with their labels, and the status bar stays on one row."""
+    """Sidebar layout at the minimum window size: the whole sidebar is visible without
+    scrolling, server and network cards share one label and value column, IP 归属 stays on
+    one line, the resource meters line up with their labels, and the status bar stays on one row."""
     for width in widths:
-        page.set_viewport_size({'width': width, 'height': 700 if platform=='windows' else 660})
+        page.set_viewport_size({'width': width, 'height': 720 if platform=='windows' else 680})
         problems = page.evaluate("""() => {
           const problems = [];
           const rect = selector => document.querySelector(selector).getBoundingClientRect();
@@ -206,6 +207,11 @@ def check_workspace_layout(page, platform, widths):
             const label=cell.querySelector('dt').getBoundingClientRect(), meter=cell.querySelector('meter').getBoundingClientRect();
             if (!near(label.left,meter.left) || !near(meter.width, rect('.server-resources meter').width) || !near(meter.right, valueRight)) problems.push('resource column '+i);
           }
+          const side=document.querySelector('.sidebar');
+          if (side.scrollHeight>side.clientHeight+1) problems.push('sidebar scrolls '+side.scrollHeight+'/'+side.clientHeight);
+          const place=document.querySelector('#ip-location');
+          const placeStyle=getComputedStyle(place), lineHeight=parseFloat(placeStyle.lineHeight)||parseFloat(placeStyle.fontSize)*1.4;
+          if (place.getBoundingClientRect().height>lineHeight*1.5) problems.push('IP location wraps');
           const actions=[...document.querySelectorAll('.connection-details-row button')].filter(b=>!b.hidden).map(b=>b.getBoundingClientRect());
           if (!actions.every(a => near(a.left, actions[0].left))) problems.push('server actions');
           const rail=rect('.workspace-bottom');
@@ -220,7 +226,7 @@ def check_workspace_layout(page, platform, widths):
           return problems;
         }""")
         assert not problems, (platform, width, problems)
-    page.set_viewport_size({'width': 820, 'height': 700 if platform=='windows' else 660})
+    page.set_viewport_size({'width': 820, 'height': 720 if platform=='windows' else 680})
 
 
 def run(evidence=None):
@@ -287,7 +293,7 @@ def run(evidence=None):
             page.wait_for_function("() => {const r=document.querySelector('#connection-progress').getBoundingClientRect();return r.top>=0 && r.bottom<=innerHeight}")
             page.evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
             capture('connecting')
-            page.set_viewport_size({'width':820,'height':700 if platform=='windows' else 660})
+            page.set_viewport_size({'width':820,'height':720 if platform=='windows' else 680})
             page.evaluate("window.motion=[];const animate=Element.prototype.animate;Element.prototype.animate=function(k,o){motion.push({step:this.classList.contains('step'),delay:o.delay,origin:k[0].transform});return animate.call(this,k,o);};finishConnect()")
             expect(page.locator('#workspace-hostname')).to_have_text('atlas-dev')
             expect(page.locator('#switch-server')).to_be_visible()

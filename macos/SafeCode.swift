@@ -214,17 +214,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
         deferredLayout = nil
         guard let area = window.screen?.visibleFrame else { return }
+        // Each screen opens at a size that shows all of it and cannot shrink below the size
+        // its layout was designed for (the workspace sidebar, cards and footers stay intact).
         let size: NSSize
+        let minimum: NSSize
         switch layout {
-        case "connecting": size = NSSize(width: 535, height: 66)
-        case "failed": size = NSSize(width: 535, height: 128)
-        case "identity": size = NSSize(width: 520, height: 350)
-        case "api": size = NSSize(width: 660, height: 495)
-        default: size = wide ? NSSize(width: 820, height: 660) : NSSize(width: 360, height: 536)
+        case "connecting": size = NSSize(width: 535, height: 66); minimum = size
+        case "failed": size = NSSize(width: 535, height: 128); minimum = size
+        case "identity": size = NSSize(width: 520, height: 350); minimum = size
+        case "api": size = NSSize(width: 720, height: 560); minimum = NSSize(width: 660, height: 495)
+        default:
+            size = wide ? NSSize(width: 900, height: 700) : NSSize(width: 360, height: 536)
+            minimum = wide ? NSSize(width: 820, height: 680) : size
         }
         let old = window.frame
-        let compact = layout == "connecting" || layout == "failed" || layout == "identity"
-        window.contentMinSize = NSSize(width: 360, height: compact ? size.height : 460)
+        let visible = window.contentRect(forFrameRect: area)
+        window.contentMinSize = NSSize(width: min(minimum.width, visible.width), height: min(minimum.height, visible.height))
         var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
         frame.size.width = min(frame.width, area.width)
         frame.size.height = min(frame.height, area.height)
@@ -235,7 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     private func makeWindow() {
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:360,height:536),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
-        window.title=isolated ? "Safe Code · 隔离预览":"Safe Code";window.minSize=NSSize(width:360,height:500);window.center();window.delegate=self;window.isReleasedWhenClosed=false
+        window.title=isolated ? "Safe Code · 隔离预览":"Safe Code";window.contentMinSize=NSSize(width:360,height:536);window.center();window.delegate=self;window.isReleasedWhenClosed=false
         web=WKWebView(frame:.zero,configuration:configuration());web.navigationDelegate=self;web.uiDelegate=self
         window.contentView=web
     }
@@ -469,7 +474,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 let current=active.window.contentRect(forFrameRect:active.window.frame)
                 let screen=active.window.screen ?? window.screen
                 let screenHeight=screen?.visibleFrame.height ?? 720
-                let fitted=max(active.window.contentMinSize.height,min(height,screenHeight-70))
+                let fitted=max(120,min(height,screenHeight-70))
+                active.window.contentMinSize=NSSize(width:active.window.contentMinSize.width,height:fitted)
                 if abs(current.height-fitted)>1 {
                     active.window.setContentSize(NSSize(width:current.width,height:fitted))
                     if let screen {
@@ -568,7 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             let size=NSSize(width:min(spec.size.width,visible.width),height:min(spec.size.height,visible.height-40))
             let panel=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
             panel.title=spec.title
-            panel.contentMinSize=NSSize(width:min(size.width,320),height:min(size.height,spec.id=="client-window" ? 220:120))
+            panel.contentMinSize=spec.id=="client-window" ? NSSize(width:min(size.width,640),height:min(size.height,420)) : NSSize(width:size.width,height:min(size.height,180))
             panel.isReleasedWhenClosed=false
             panel.delegate=self
             let frame=panel.frame
@@ -738,7 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let size=NSSize(width:width,height:min(730,visible.height-36,width * 0.72))
         let panel=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         panel.title="Safe Code API · 网关管理"
-        panel.contentMinSize=NSSize(width:min(805,size.width),height:min(400,size.height))
+        panel.contentMinSize=NSSize(width:min(805,size.width),height:min(560,size.height))
         panel.isReleasedWhenClosed=false
         panel.delegate=self
         let content=GatewayPanel(openDirectory:{[weak self] in self?.showGatewayDirectory()}) { [weak self] action,args,reply in
@@ -879,9 +885,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             servicesWeb?.evaluateJavaScript("window.safeCodeRefreshPreferences?.()",completionHandler:nil)
             return
         }
-        let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:440,height:565),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        let screenArea=(window.screen ?? NSScreen.main)?.visibleFrame.size ?? NSSize(width:480,height:740)
+        let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:480,height:min(740,screenArea.height-60)),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         panel.title="更新与反馈"
-        panel.minSize=NSSize(width:360,height:400)
+        panel.contentMinSize=NSSize(width:400,height:min(480,screenArea.height-60))
         panel.isReleasedWhenClosed=false
         panel.delegate=self
         let view=WKWebView(frame:.zero,configuration:configuration(services:true))

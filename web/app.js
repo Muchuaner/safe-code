@@ -368,7 +368,7 @@ async function queryIpInfo(ip){
     const response=await fetch('https://ip.net.coffee/api/ip/lookup/'+encodeURIComponent(ip),{signal:controller.signal,credentials:'omit',referrerPolicy:'no-referrer'});
     if(!response.ok)throw new Error('查询失败');const data=await response.json();if(ipQueryController!==controller)return;
     const geo=selectGeoConsensus(data);const countries={'Japan':'日本','United States':'美国','Hong Kong':'香港','Singapore':'新加坡','Germany':'德国','United Kingdom':'英国','South Korea':'韩国'};const cities={'Tokyo':'东京','New York':'纽约','Los Angeles':'洛杉矶','Singapore':'新加坡'};
-    $('#ip-location').textContent=[countries[geo.country]||geo.country,cities[geo.city]||geo.city].filter(Boolean).join(' · ')||'定位待确认';
+    $('#ip-location').textContent=countries[geo.country]||geo.country||'定位待确认';$('#ip-location').title=[countries[geo.country]||geo.country,cities[geo.city]||geo.city].filter(Boolean).join(' · ');
     const score=data.trust_score;const valid=typeof score==='number'&&Number.isFinite(score)&&score>=0&&score<=100;
     $('#ip-score').textContent=valid?String(score):'—';$('#score-unit').textContent=valid?' / 100':'';$('#rating-state').textContent=geo.source;
     $('#score-source').title='定位优先采用 Net.Coffee 多源综合结果；评分可能按网段缓存，并非 Claude 官方评分。';

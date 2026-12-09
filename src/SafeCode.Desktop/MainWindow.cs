@@ -86,13 +86,15 @@ public sealed class MainWindow : Window
     {
         if (WindowState != WindowState.Normal) { deferredLayout = (layout, wide); return; }
         deferredLayout = null;
-        var (width, height) = layout switch
+        // Each screen opens at a size that shows all of it and cannot shrink below the size
+        // its layout was designed for. Heights include the 43px title bar drawn by the page.
+        var (width, height, minWidth, minHeight) = layout switch
         {
-            "connecting" => (535, 106),
-            "failed" => (535, 173),
-            "identity" => (520, 390),
-            "api" => (660, 495),
-            _ => wide ? (820, 700) : (360, 536)
+            "connecting" => (535, 106, 535, 106),
+            "failed" => (535, 173, 535, 173),
+            "identity" => (520, 390, 520, 390),
+            "api" => (720, 600, 660, 535),
+            _ => wide ? (900, 740, 820, 720) : (360, 536, 360, 536)
         };
         var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         var area = System.Windows.Forms.Screen.FromHandle(handle).WorkingArea;
@@ -105,7 +107,8 @@ public sealed class MainWindow : Window
             area.Left, Math.Max(area.Left, area.Right - w * dpi.DpiScaleX));
         double y = Math.Clamp(origin.Y + (ActualHeight - h) * dpi.DpiScaleY / 2,
             area.Top, Math.Max(area.Top, area.Bottom - h * dpi.DpiScaleY));
-        MinHeight = Math.Min(h, layout is "connecting" or "failed" or "identity" ? height : 495);
+        MinWidth = Math.Min(minWidth, area.Width / dpi.DpiScaleX);
+        MinHeight = Math.Min(minHeight, area.Height / dpi.DpiScaleY);
         Left += (x - origin.X) / dpi.DpiScaleX;
         Top += (y - origin.Y) / dpi.DpiScaleY;
         Width = w;
@@ -144,7 +147,7 @@ public sealed class MainWindow : Window
         };
         Title = "Safe Code"; Width = 360; Height = 536;
         UseLayoutRounding = SnapsToDevicePixels = true;
-        MinWidth = 360; MinHeight = 500; WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        MinWidth = 360; MinHeight = 536; WindowStartupLocation = WindowStartupLocation.CenterScreen;
         WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.CanResize; Background = Brushes.White;
         Icon = System.Windows.Media.Imaging.BitmapFrame.Create(new Uri("pack://application:,,,/Icons/safe-code-shortcut.ico"));
         // Remove the native caption strip as well as the HTML caption; keep edge resizing.
