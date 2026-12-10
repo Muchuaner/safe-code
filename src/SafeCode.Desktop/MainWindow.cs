@@ -174,6 +174,7 @@ public sealed class MainWindow : Window
         if(!IsAcceptance)
         {
             keyAccess=new DesktopKeyAccess(dataDirectory,LocalSecrets.Protect,LocalSecrets.Unprotect,diagnostics:CanReportDiagnostics?services:null, authorizePolicy:WindowsPolicyConsent.Apply);
+            _=keyAccess.RunParkedUnbindRetriesAsync(lifetime.Token);
             Activated+=(_,_)=>keyAccess?.WakeHistory();
             claudeBridge=new ClaudeCodexBridge(dataDirectory);
             integrationTimer.Tick+=async(_,_)=>
@@ -483,9 +484,9 @@ public sealed class MainWindow : Window
         {
             try
             {
-                try{await KeyAccess.DisableAsync(ct);}
-                finally{await StopKeyDeviceAsync();}
-                if(KeyAccess.Configured)throw new InvalidOperationException("原网关尚未确认解绑，请先点击「重试解绑」查看结果。");
+                bool usedHostControl=KeyAccess.ReusesHostControl;
+                await KeyAccess.SuspendForSwitchAsync(setup.Remote,ct);
+                await StopKeyDeviceAsync(retainBinding:true,usedHostControl:usedHostControl);
             }
             catch(Exception error)
             {
@@ -590,7 +591,7 @@ public sealed class MainWindow : Window
         finally{deploying=false;activeStep="";}
     }
 
-    private async Task StopKeyDeviceAsync()
+    private async Task StopKeyDeviceAsync(bool retainBinding=false,bool usedHostControl=false)
     {
         if(keyDeviceTunnel is { } tunnel)
         {
@@ -601,8 +602,11 @@ public sealed class MainWindow : Window
         if(keyStartedHost is { } target)
         {
             keyStartedHost=null;
-            if(hostControl?.IsEnabledFor(target)==true)await hostControl.DisableAsync();
+            if(hostControl?.IsEnabledFor(target)==true)
+                await hostControl.DisableAsync(removeRemoteRegistration:!retainBinding);
         }
+        else if(retainBinding&&usedHostControl&&hostControl?.Enabled==true)
+            await hostControl.DisableAsync(removeRemoteRegistration:false);
     }
 
     private async Task<object?> HandleAsync(string operation,JsonElement args,Action<Exception>? observeFailure=null)
@@ -652,7 +656,10 @@ public sealed class MainWindow : Window
                 if(keyResult is not DesktopKeyAccess.DeviceSetup setup)return keyResult;
                 pendingKeyDevice=setup;
                 if(Read("savedId")!=""&&await KeyAccess.HasDeviceConsentAsync(setup.Remote,lifetime.Token))
-                    return await AuthorizeKeyDeviceAsync(lifetime.Token);
+                {
+                    try{return await AuthorizeKeyDeviceAsync(lifetime.Token);}
+                    finally{pendingKeyDevice=null;}
+                }
                 var keyHost=setup.HostSession;
                 bool existingControl=keyHost!=null&&hostControl?.IsEnabledFor(keyHost)==true;
                 return new { requiresDevice=true, reuseControl=keyHost!=null, existingControl,

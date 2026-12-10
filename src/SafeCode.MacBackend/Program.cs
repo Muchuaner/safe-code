@@ -4,6 +4,7 @@ using System.Text.Json;
 using SafeCode.Core;
 using SafeCode.Desktop;
 
+if(args.Contains("--self-test-key-switch")){await DesktopKeySwitchSelfTest.RunAsync();return;}
 if(!OperatingSystem.IsMacOS())throw new PlatformNotSupportedException("仅支持 macOS。");
 if(args.Contains("--self-test")){await MacSelfTest.RunAsync();return;}
 if(args.Length!=2||args[0]!="--data-directory")throw new ArgumentException("请从 Safe Code.app 启动。");
@@ -31,6 +32,7 @@ internal sealed class MacBackend : IDisposable
     private DesktopKeyAccess? keyAccess;
     private DesktopKeyAccess.DeviceSetup? pendingKeyDevice;
     private MacDeviceTunnel? keyDeviceTunnel;
+    private readonly object keyAccessGate=new();
     private SshSession? keyStartedHost;
     private MacHostControl? hostControl;
     private CancellationTokenSource? connecting,browsing;
@@ -109,9 +111,9 @@ internal sealed class MacBackend : IDisposable
         {
             try
             {
-                try{await KeyAccess().DisableAsync(ct);}
-                finally{await StopKeyDeviceAsync();}
-                if(KeyAccess().Configured)throw new InvalidOperationException("原网关尚未确认解绑，请先点击「重试解绑」查看结果。");
+                bool usedHostControl=KeyAccess().ReusesHostControl;
+                await KeyAccess().SuspendForSwitchAsync(setup.Remote,ct);
+                await StopKeyDeviceAsync(retainBinding:true,usedHostControl:usedHostControl);
             }
             catch(Exception error)
             {
@@ -238,7 +240,7 @@ internal sealed class MacBackend : IDisposable
         finally{step="";}
     }
 
-    private async Task StopKeyDeviceAsync()
+    private async Task StopKeyDeviceAsync(bool retainBinding=false,bool usedHostControl=false)
     {
         if(keyDeviceTunnel is { } tunnel)
         {
@@ -249,8 +251,11 @@ internal sealed class MacBackend : IDisposable
         if(keyStartedHost is { } target)
         {
             keyStartedHost=null;
-            if(hostControl?.IsEnabledFor(target)==true)await hostControl.DisableAsync(CancellationToken.None);
+            if(hostControl?.IsEnabledFor(target)==true)
+                await hostControl.DisableAsync(CancellationToken.None,removeRemoteRegistration:!retainBinding);
         }
+        else if(retainBinding&&usedHostControl&&hostControl?.Enabled==true)
+            await hostControl.DisableAsync(CancellationToken.None,removeRemoteRegistration:false);
     }
 
     private async Task<object?> HandleAsync(string op,JsonElement args,Action<Exception>? observeFailure=null)
@@ -333,7 +338,10 @@ internal sealed class MacBackend : IDisposable
                 if(keyResult is not DesktopKeyAccess.DeviceSetup setup)return keyResult;
                 pendingKeyDevice=setup;
                 if(Read("savedId")!=""&&await KeyAccess().HasDeviceConsentAsync(setup.Remote,ct))
-                    return await AuthorizeKeyDeviceAsync(ct);
+                {
+                    try{return await AuthorizeKeyDeviceAsync(ct);}
+                    finally{pendingKeyDevice=null;}
+                }
                 var keyHost=setup.HostSession;
                 bool existingControl=keyHost!=null&&hostControl?.IsEnabledFor(keyHost)==true;
                 return new{requiresDevice=true,reuseControl=keyHost!=null,existingControl,
@@ -610,8 +618,16 @@ internal sealed class MacBackend : IDisposable
     private SshSession RequireGatewaySession(bool fromApiAccess = false) => connectionPending == 0 && session?.Server != null
         ? session : throw new InvalidOperationException(fromApiAccess ? DesktopKeyAccess.ManagementLoginRequired : "请先连接服务器。");
     private SshSession RequireSession()=>connectionPending==0&&session?.IsConnected==true&&session.Server!=null?session:throw new SshSessionUnavailableException("SSH 已断开，请重新连接。");
-    private DesktopKeyAccess KeyAccess()=>keyAccess??=new DesktopKeyAccess(directory,LocalSecrets.Protect,LocalSecrets.Unprotect,
-        diagnostics:services);
+    private DesktopKeyAccess KeyAccess()
+    {
+        lock(keyAccessGate)
+        {
+            if(keyAccess!=null)return keyAccess;
+            keyAccess=new DesktopKeyAccess(directory,LocalSecrets.Protect,LocalSecrets.Unprotect,diagnostics:services);
+            if(!offline)_=keyAccess.RunParkedUnbindRetriesAsync(lifetime.Token);
+            return keyAccess;
+        }
+    }
     private void Log(string operation,string line)
     {
         string diagnostic=operation=="folder"?"directory_list":string.IsNullOrEmpty(operation)?"connection":operation;
