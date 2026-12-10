@@ -280,14 +280,14 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     queryIpInfo=async function(ip){
       const attempt=connectionAttempt;
       const current=()=>attempt===connectionAttempt&&ip===serverConnection.egressIp;
-      if(!isPublicIpv4(ip)){$('#ip-location').textContent='暂无归属地';$('#ip-score').textContent='—';$('#score-unit').textContent='';$('#rating-state').textContent='';return;}
-      $('#rating-state').textContent='查询中';$('#ip-location').textContent='正在查询…';$('#ip-score').textContent='—';$('#score-unit').textContent='';
+      if(!isPublicIpv4(ip)){$('#ip-location').textContent='暂无归属地';$('#ip-location').title='';$('#ip-score').textContent='—';$('#score-unit').textContent='';$('#rating-state').textContent='';return;}
+      $('#rating-state').textContent='查询中';$('#ip-location').textContent='正在查询…';$('#ip-location').title='';$('#ip-score').textContent='—';$('#score-unit').textContent='';
       try{
         const info=await native('ip.info',{ip});
         if(!current())return;
-        $('#ip-location').textContent=info.location||'暂无归属地';$('#ip-score').textContent=info.score===null?'—':String(info.score);$('#score-unit').textContent=info.score===null?'':' / 100';$('#rating-state').textContent=info.geoSource;
+        const place=String(info.location||'').trim();$('#ip-location').textContent=place.split(' · ')[0].trim()||'暂无归属地';$('#ip-location').title=place;$('#ip-score').textContent=info.score===null?'—':String(info.score);$('#score-unit').textContent=info.score===null?'':' / 100';$('#rating-state').textContent=info.geoSource;
         $('#score-source').title='定位：'+info.geoSource+(info.hasGeoConflict?'（部分来源存在分歧）':'')+'；评分为第三方'+(info.isSubnetScore?'网段':'IP')+'评分。';
-      }catch{if(current()){$('#rating-state').textContent='暂不可用';$('#ip-location').textContent='暂无归属地';$('#ip-score').textContent='—';}}
+      }catch{if(current()){$('#rating-state').textContent='暂不可用';$('#ip-location').textContent='暂无归属地';$('#ip-location').title='';$('#ip-score').textContent='—';}}
     };
     let connectionAttempt=0;let connectionReady=false;let connectionInFlight=false;let lastSettings=null;
     function applyDeploymentSettings(settings){
@@ -314,7 +314,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         busy=false;renderTasks();
         for(const value of $$('.network-top strong'))value.textContent='—';
         $('#rating-state').textContent='未连接';
-        $('#ip-location').textContent='等待连接服务器';
+        $('#ip-location').textContent='等待连接服务器';$('#ip-location').title='';
         $('#server-address').textContent='待确认';
       }
       renderConnectionKeyAction();
@@ -342,7 +342,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#account-settings').close();$('#localization-dialog').close();
       states=Array(tasks.length).fill('pending');taskLogs=Array(tasks.length).fill('等待连接完成。');selectedTasks.clear();selecting=false;renderTasks();
       serverConnection={ingressIp:settings.host,egressIp:''};$('#server-ingress').textContent=settings.host;$('#server-address').textContent='正在检查…';
-      $('#ip-location').textContent='等待连接';$('#ip-score').textContent='—';$('#score-unit').textContent='';$('#rating-state').textContent='待检查';setMetrics(null);
+      $('#ip-location').textContent='等待连接';$('#ip-location').title='';$('#ip-score').textContent='—';$('#score-unit').textContent='';$('#rating-state').textContent='待检查';setMetrics(null);
       switchMode('deployment');lockWorkspace(true);showScreen('workspace');connectionProgress('正在连接服务器…');$('#connection-progress-text').focus({preventScroll:true});
     }
     async function confirmServerIdentity(response){const changed=!!response.key.previousFingerprint;

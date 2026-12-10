@@ -1675,6 +1675,12 @@ html:not(.native-client) .window.wide:has(#workspace-screen[data-phase="failed"]
   color: currentColor;
 }
 
+/* IP 归属 shows the country only; the full place is in the tooltip. */
+#ip-location {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 #rating-state:not(:empty) {
   margin-left: 6px;
   color: var(--text-4);

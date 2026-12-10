@@ -94,7 +94,8 @@ def test_manual_deployment():
                     page.locator('#username').fill('root')
                     page.locator('#password').fill('fixture-password-only')
                     page.locator('#connect').click()
-                    expect(page.locator('#ip-location')).to_have_text('美国 · 纽约')
+                    expect(page.locator('#ip-location')).to_have_text('美国')
+                    expect(page.locator('#ip-location')).to_have_attribute('title','美国 · 纽约')
 
                 def assert_all_locked():
                     row_deployments = page.locator('#steps .deploy-button:not(.locale-settings-button)')
