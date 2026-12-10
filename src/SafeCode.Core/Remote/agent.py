@@ -1984,6 +1984,8 @@ def repair_safe_code_api(entry, command, options, work_python):
             result = replace_gateway_programs(entry,command,source,state,work_python,revision,
                                               (cloud,cloud_unit,cloud_script) if with_cloud else None)
             migrate_default_cloudcli_memory_limit(entry)
+            if cloud_unit.is_file():
+                install_cloud_usage_plugin(NODE_ROOT)
             return result
 
 # Use the installed Safe Code module under the work account so the same private-file and
