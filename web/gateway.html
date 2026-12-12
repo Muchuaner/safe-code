@@ -36,6 +36,7 @@
         <button id="gateway-prompt-review" type="button" aria-haspopup="dialog" disabled>前置审查 <span id="prompt-review-state" hidden></span></button>
         <button id="gateway-key-queue" type="button" aria-haspopup="dialog" disabled>API 排队 <span id="key-queue-state" hidden></span></button>
         <button id="gateway-concurrency" type="button" aria-haspopup="dialog" disabled>处理槽位</button>
+        <button id="gateway-backend" type="button" aria-haspopup="dialog" disabled>默认后端 <span id="gateway-backend-state" hidden></span></button>
       </div>
       <div id="gateway-claude-limits" class="gateway-quota" role="group" aria-label="Claude 订阅用量">
         <span class="quota-heading">Claude 用量<small class="quota-timezone" hidden>重置 · 北京时间</small></span>
@@ -209,6 +210,21 @@
     </form>
   </dialog>
 
+  <dialog id="backend-dialog" aria-labelledby="backend-title">
+    <form id="backend-form">
+      <header class="dialog-heading"><h2 id="backend-title">默认对话后端</h2><button type="button" class="close" data-close aria-label="关闭">×</button></header>
+      <div class="dialog-content">
+        <label>网关默认后端<select id="backend-value"><option value="">未设置（有 CloudCLI 配置时用 CloudCLI）</option><option value="cloudcli">CloudCLI 任务转发</option><option value="faithful">忠实代理（还原原版）</option></select></label>
+        <p class="muted">CloudCLI 把任务交远端执行（旧行为）；忠实代理透传提示词/工具/历史、工具在本机执行（更还原原版）。</p>
+        <label class="prompt-review-switch"><span>整体替换系统提示<small>关＝追加：保留 CLI 原生身份＋Desktop 提示，指纹风险低、手感略逊。开＝替换：仅 Desktop 提示，最还原但指纹更显眼。</small></span><input id="backend-prompt-replace" type="checkbox" role="switch"></label>
+        <p class="muted"><strong>控制风险两前提：</strong>① 单用户自用（不分发/转售 Key）；② 保持默认 append。replace 仅在自用且接受更高上游指纹时开启。</p>
+        <p class="muted">未单独选择后端的 Key 跟随此默认。保存后需重启网关服务生效；干净 VPS 设为忠实代理后可免 CloudCLI 手动配置公网。</p>
+        <p id="backend-status" class="notice" role="status"></p>
+      </div>
+      <footer class="dialog-footer"><button type="button" data-close>关闭</button><button class="primary" id="save-backend" type="submit">保存</button></footer>
+    </form>
+  </dialog>
+
   <dialog id="key-queue-dialog" aria-labelledby="key-queue-title">
     <form id="key-queue-form">
       <header class="dialog-heading"><h2 id="key-queue-title">API 排队</h2><button type="button" class="close" data-close aria-label="关闭">×</button></header>
@@ -249,6 +265,7 @@
     <form id="key-form">
       <header class="dialog-heading"><h2 id="editor-title">创建密钥</h2><button type="button" class="close" data-close aria-label="关闭">×</button></header>
       <div class="dialog-content">
+        <p class="muted"><strong>安全前提：</strong>Key 仅限本人自用；向他人分发或转售订阅违反 Anthropic 条款，显著抬高封号风险。</p>
         <section class="form-section" aria-labelledby="key-section-basic">
           <h3 class="form-section-title" id="key-section-basic">基本信息</h3>
           <label>备注<input type="text" id="note" maxlength="120" placeholder="例如：工作笔记本"></label>
@@ -262,6 +279,7 @@
           <div class="key-policy-fields form-row">
             <label><span id="model-policy-label">模型管理</span><select id="model-policy" aria-labelledby="model-policy-label"><option value="all">全部模型（网关提供）</option><option value="selected">仅允许所选模型</option></select></label>
             <label><span id="expiry-policy-label">失效时间</span><select id="expiry-policy" aria-labelledby="expiry-policy-label"><option value="never">永不过期</option><option value="scheduled">指定时间</option></select></label>
+            <label id="backend-field" hidden><span id="backend-policy-label">对话后端</span><select id="backend-policy" aria-labelledby="backend-policy-label"><option value="">跟随网关默认</option><option value="cloudcli">CloudCLI 任务转发</option><option value="faithful">忠实代理（还原原版）</option></select><small>CloudCLI：任务交远端执行，旧行为。忠实代理：提示词/工具/历史透传、工具在本机执行，更还原原版。切换后新对话生效。</small></label>
           </div>
           <div id="model-picker" hidden>
             <div class="model-picker-status"><p id="model-status" class="muted" role="status"></p><button id="reload-models" type="button" hidden>重试</button></div>

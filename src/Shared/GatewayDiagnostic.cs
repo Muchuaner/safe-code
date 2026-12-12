@@ -15,9 +15,9 @@ internal sealed class GatewayDiagnostic
     ];
     private static readonly Dictionary<string, string[]> Choices = new()
     {
-        ["backend"] = ["cloudcli", "claude_code", "unknown"],
+        ["backend"] = ["cloudcli", "claude_code", "faithful", "unknown"],
         ["stage"] = ["gateway_auth", "device_check", "request_decode", "gateway_validation",
-            "gateway_queue", "session_route", "cloudcli_connect", "cloudcli_response", "cli_turn", "anthropic_response"],
+            "gateway_queue", "session_route", "cloudcli_connect", "cloudcli_response", "cli_turn", "faithful_turn", "anthropic_response"],
         ["modelFamily"] = ["opus", "sonnet", "haiku", "fable", "mythos"],
         ["errorType"] = ErrorTypes,
         ["anthropicError"] = ErrorTypes,

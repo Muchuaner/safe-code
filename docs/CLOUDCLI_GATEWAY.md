@@ -2,9 +2,11 @@
 
 ## 网关架构约束
 
-API Key 接入的唯一模型调用链路是 **SafeCode 网关 → CloudCLI → Claude Code**。由 CloudCLI 启动 Claude Code。CloudCLI 使用独立发布的上游版本，网关安全改动由 SafeCode 的请求处理、设备授权和部署配置实现。CloudCLI 不可用时，网关直接返回错误。
+API Key 接入的默认模型调用链路是 **SafeCode 网关 → CloudCLI → Claude Code**。由 CloudCLI 启动 Claude Code。CloudCLI 使用独立发布的上游版本，网关安全改动由 SafeCode 的请求处理、设备授权和部署配置实现。CloudCLI 不可用时，网关直接返回错误。
 
-旧后端的 `DESKTOP_LAUNCHER`、`Channel`、`Conversation` 及 `Manager` 中的直启分支都标记为**待删除**。禁止恢复、扩展或将它们用作兼容回退。网关内直接启动 CLI 的模型目录和订阅用量探测也待迁移并删除。
+自 0.4.49 起新增经批准的并行链路：**忠实代理（`desktop_backend: "faithful"`）**。该模式下网关直接驱动 Claude Code 作为纯推理引擎，Desktop 保留系统提示、客户端工具与编排权，工具调用经 MCP 桥接回 Desktop 执行。设计与边界见 [FAITHFUL_DESKTOP.md](FAITHFUL_DESKTOP.md)。忠实代理不是旧直启分支的恢复：它不经过 `DESKTOP_LAUNCHER`/`Channel`/`Conversation` 或 Codex node 通道。
+
+旧后端的 `DESKTOP_LAUNCHER`、`Channel`、`Conversation` 及 `Manager` 中的直启分支仍标记为**待删除**。禁止恢复、扩展或将它们用作兼容回退。网关内直接启动 CLI 的模型目录和订阅用量探测也待迁移并删除。
 
 ## 请求链路
 

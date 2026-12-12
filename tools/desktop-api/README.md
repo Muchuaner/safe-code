@@ -18,7 +18,11 @@ Safe Code 的 Claude Desktop 网关通过同一台 VPS 上的 CloudCLI 处理对
 
 创建或编辑密钥时可填写累计美元额度，留空不限额。余额等于累计额度减已用金额。请求完成后扣除实际观测用量的估算费用，余额用完则后续 Messages 请求返回 HTTP 402。一笔在余额为正时开始的请求可能使余额变为负数。提高累计额度即可补充余额。
 
-手动安装时，将本目录的 `install.sh`、`server.py`、`management.py`、`claude_usage.py`、`pricing.py`、`configure_cloudcli.py`、`host_control_mcp.py`、`device_bridge.py`、`prompt_review.py`，以及 `src/SafeCode.Core/Remote/` 中的 `desktop_gateway.py` 和 `codex_bridge.zip` 放在同一目录。将示例中的账户名、监听地址和端口替换为你的配置，再以管理员身份运行以下命令。
+### 忠实代理模式
+
+网关 `config.json` 设置 `"desktop_backend": "faithful"` 后，Messages 请求改由忠实代理处理：Desktop 的系统提示、客户端工具与完整历史原样透传，网关直接驱动 VPS 上的 Claude Code 做纯推理，Desktop 工具调用经 MCP 桥接回本机执行；`count_tokens` 返回本地估算，流式为原生事件直转。附件、计划与工具审批由 Desktop 原生处理，不再依赖 CloudCLI 网页授权。设计、安全边界与已知限制见 [忠实代理说明](../../docs/FAITHFUL_DESKTOP.md)。未设置该键时行为不变。两种后端可共存：密钥管理的「对话后端」可按 Key 选择 CloudCLI 转发或忠实代理，未选择时跟随网关默认。
+
+手动安装时，将本目录的 `install.sh`、`server.py`、`management.py`、`claude_usage.py`、`pricing.py`、`configure_cloudcli.py`、`host_control_mcp.py`、`device_bridge.py`、`prompt_review.py`，以及 `src/SafeCode.Core/Remote/` 中的 `desktop_gateway.py`、`faithful_desktop.py`、`desktop_tool_bridge.py` 和 `codex_bridge.zip` 放在同一目录。将示例中的账户名、监听地址和端口替换为你的配置，再以管理员身份运行以下命令。
 
 ```sh
 bash install.sh workspace 192.0.2.10 45143

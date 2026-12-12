@@ -72,7 +72,7 @@ class KeyRegistry:
             columns = {row['name'] for row in db.execute('PRAGMA table_info(keys)')}
             for column, kind in (('budget_nanos', 'INTEGER'), ('expires_at', 'INTEGER'), ('allowed_models', 'TEXT'),
                                  ('project_bindings', 'TEXT'), ('developer_mode', 'INTEGER NOT NULL DEFAULT 0'),
-                                 ('raw_messages', 'INTEGER NOT NULL DEFAULT 0')):
+                                 ('raw_messages', 'INTEGER NOT NULL DEFAULT 0'), ('backend', 'TEXT')):
                 if column not in columns:
                     db.execute(f'ALTER TABLE keys ADD COLUMN {column} {kind}')
             if 'cost_nanos' not in {row['name'] for row in db.execute('PRAGMA table_info(usage)')}:
@@ -150,13 +150,20 @@ class KeyRegistry:
             raise GatewayError('API Key 已过期或已撤销。', 401)
         return None if policy['allowed_models'] is None else frozenset(json.loads(policy['allowed_models']))
 
+    def backend_policy(self, key_id):
+        """Per-key chat backend override; None follows the gateway default."""
+        with self.connect() as db:
+            row = db.execute('SELECT backend FROM keys WHERE id=? AND revoked=0', (key_id,)).fetchone()
+        return row['backend'] if row else None
+
     def register(self, key_id, note='', rpm=0, budget_nanos=None):
         with self.connect() as db:
             db.execute('INSERT OR IGNORE INTO keys(id,note,rpm,created,budget_nanos) VALUES(?,?,?,?,?)',
                        (key_id, note, rpm, int(time.time()), budget_nanos))
 
     def issue(self, key_id, note='', rpm=0, budget_nanos=None, *,
-              expires_at=None, allowed_models=None, project_bindings=None, developer_mode=False, raw_messages=False):
+              expires_at=None, allowed_models=None, project_bindings=None, developer_mode=False, raw_messages=False,
+              backend=None):
         marker = self.root/'keys'/key_id
         def requires_grant(db):
             ids = db.execute('SELECT id FROM keys').fetchall()
@@ -168,9 +175,9 @@ class KeyRegistry:
         try:
             with self.premium_write('extra_api_key', requires_grant) as (db, _):
                 db.execute('INSERT INTO keys(id,note,rpm,created,budget_nanos,expires_at,allowed_models,project_bindings,'
-                           'developer_mode,raw_messages) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                           'developer_mode,raw_messages,backend) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                            (key_id, note, rpm, int(time.time()), budget_nanos, expires_at, allowed_models,
-                            project_bindings, developer_mode, developer_mode and raw_messages))
+                            project_bindings, developer_mode, developer_mode and raw_messages, backend))
                 marker.touch(mode=0o600, exist_ok=False)
                 created = True
         except BaseException:
@@ -245,13 +252,14 @@ class KeyRegistry:
         return developer, developer and bool(row['raw_messages'])
 
     def update(self, key_id, note, rpm, *, budget_nanos=..., expires_at=..., allowed_models=...,
-               project_bindings=..., developer_mode=..., raw_messages=...):
+               project_bindings=..., developer_mode=..., raw_messages=..., backend=...):
         with self.connect() as db:
             if not db.execute('UPDATE keys SET note=?, rpm=? WHERE id=?', (note,rpm,key_id)).rowcount:
                 raise ValueError('找不到该 Key。')
             for column, value in (('budget_nanos', budget_nanos), ('expires_at', expires_at),
                                   ('allowed_models', allowed_models), ('project_bindings', project_bindings),
-                                  ('developer_mode', developer_mode), ('raw_messages', raw_messages)):
+                                  ('developer_mode', developer_mode), ('raw_messages', raw_messages),
+                                  ('backend', backend)):
                 if value is not ...:
                     db.execute(f'UPDATE keys SET {column}=? WHERE id=?', (value, key_id))
             if developer_mode is not ... or raw_messages is not ...:
@@ -347,7 +355,7 @@ class KeyRegistry:
         with self.connect() as db:
             rows = db.execute('''
                 SELECT k.id,k.note,k.rpm,k.created,k.budget_nanos,k.expires_at,k.allowed_models,k.project_bindings,k.revoked,
-                       k.developer_mode,k.raw_messages,
+                       k.developer_mode,k.raw_messages,k.backend,
                        COALESCE(SUM(u.cost_nanos),0) AS cost_nanos,
                        COALESCE(SUM(u.unpriced_tokens),0) AS unpriced_tokens,
                        COALESCE(SUM(u.requests),0) AS requests,COALESCE(SUM(u.failures),0) AS failures,

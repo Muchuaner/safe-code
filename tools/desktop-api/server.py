@@ -264,11 +264,19 @@ class PublicHandler(Handler):
             return self.device_error(401, '请提供有效的 SafeCode Key。')
         if not self.safecode_client():
             return self.device_error(403, '请通过 Safe Code 客户端访问。', 'safecode_client_required')
-        if self.server.config['cloudcli'] is None:
+        if self.server.config['cloudcli'] is None and not self.server.faithful_default:
             return self.backend_required()
         try:
             allowed = self.server.registry.model_policy(self.digest)
             manager = self.manager
+            faithful = getattr(self.server, 'faithful_default', None) is True
+            if not faithful and isinstance(getattr(self, 'digest', None), str):
+                faithful = self.server.registry.backend_policy(self.digest) == 'faithful'
+            if faithful and getattr(manager, 'faithful', None) is not None:
+                catalog = manager.faithful.catalog(allowed)
+                if self.path.partition('?')[2] == 'catalog=web':
+                    return self.reply(200, {**catalog, 'cloudcliWebAccountConfigured': False})
+                return self.reply(200, catalog)
             if self.path.partition('?')[2] == 'catalog=web':
                 if self.headers.get('X-SafeCode-Key-Check') == '1':
                     verify_cloudcli_agent(manager.cloudcli.config)
@@ -478,11 +486,12 @@ class PublicHandler(Handler):
         proof = self.headers.get('X-SafeCode-Device-Proof')
         if not self.authorized():
             return self.reject_device_message(401, 'SafeCode API Key 无效或已停用。', 'key_rejected')
-        if self.server.config['cloudcli'] is None:
+        if self.server.config['cloudcli'] is None and not self.server.faithful_default:
             return self.reject_device_message(503, CLOUDCLI_REQUIRED)
         if self.headers.get('X-SafeCode-Diagnostics') == '1':
             active, waiting, slots = self.server.queue.snapshot()
-            diagnostic(backend='cloudcli' if self.server.config['cloudcli'] else 'claude_code',
+            diagnostic(backend='faithful' if self.server.config.get('desktop_backend') == 'faithful'
+                       else ('cloudcli' if self.server.config['cloudcli'] else 'claude_code'),
                        active=min(1000000, sum(active.values())), waiting=min(1000000, sum(waiting.values())),
                        slots=min(1000000, slots))
         if not self.safecode_client() or not device or not proof:
@@ -660,7 +669,7 @@ class PublicHandler(Handler):
             if self.server.registry.balance_exhausted(self.digest):
                 raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
             manager = self.server.account(self.digest, self.platform, self.device, create=False)
-            if manager is not None and manager.cloudcli is not None and desktop_side_question(data) is None:
+            if manager is not None and getattr(manager, 'faithful', None) is None and manager.cloudcli is not None and desktop_side_question(data) is None:
                 def authorize_resume(resolved_model):
                     self.verify_admitted_device()
                     self.check_model(resolved_model)
@@ -755,11 +764,12 @@ class PublicServer(ThreadingHTTPServer):
         if cloudcli and not ipaddress.ip_address(config['bind']).is_loopback and cloudcli_requires_loopback(cloudcli):
             raise ValueError('直连 CloudCLI 网关不支持共享工作站，并且必须保留已配置的桌面工具审批。')
         self.root, self.config = root, {**config, 'cloudcli': cloudcli}
+        self.faithful_default = config.get('desktop_backend') == 'faithful'
         self.review_prompt = PromptReviewer(root, cloudcli)
         self.frp_port = config.get('deviceFrpPort')
         if self.frp_port is not None and (type(self.frp_port) is not int or not 1024 <= self.frp_port <= 65535):
             raise ValueError('专用 FRP 控制端口无效。')
-        self.devices = Devices(root) if cloudcli and self.frp_port else None
+        self.devices = Devices(root) if (cloudcli or self.faithful_default) and self.frp_port else None
         self.owner_hosts = OwnerHosts(root)
         self.accounts = {}
         self.lock = threading.Lock()
@@ -853,26 +863,33 @@ class PublicServer(ThreadingHTTPServer):
                 if device:
                     folder = self.account_folder(digest, platform, device['id'], device.get('workspace_machine'))
                 folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-                m = PublicManager(folder, {**self.config, 'instance':digest[:32], 'clientPlatform':platform,
-                                           'pairedDevice':device}, review_prompt=self.review_prompt)
+                config = {**self.config, 'instance':digest[:32], 'clientPlatform':platform, 'pairedDevice':device}
+                key_backend = self.registry.backend_policy(digest)
+                if key_backend in ('cloudcli', 'faithful'):
+                    config['desktop_backend'] = key_backend
+                m = PublicManager(folder, config, review_prompt=self.review_prompt,
+                                  require_cloudcli=config.get('desktop_backend') != 'faithful')
                 m.answer_translator = self.review_prompt.answer_translator
                 m.question_translator = self.review_prompt.question_translator
                 m.account_footer = lambda model, usage, meter: self.account_footer(digest, model, usage, meter)
+                def attach_usage(meter):
+                    meters = getattr(m.accounting, 'live_usage', None)
+                    if meters is not None and meter not in meters:
+                        meters.append(meter)
+
+                def open_usage():
+                    if not hasattr(m.accounting, 'live_usage'):
+                        return None
+                    meter = RealtimeUsage(self.registry, digest, Path.home())
+                    attach_usage(meter)
+                    return meter
+
+                if m.faithful:
+                    m.faithful.open_live_usage = open_usage
+                    m.faithful.attach_live_usage = attach_usage
+                    m.faithful.requires_budget_abort = lambda: self.registry.admission_balance(digest)[0]
                 if m.cloudcli:
                     m.cloudcli.parallel = True
-
-                    def attach_usage(meter):
-                        meters = getattr(m.accounting, 'live_usage', None)
-                        if meters is not None and meter not in meters:
-                            meters.append(meter)
-
-                    def open_usage():
-                        if not hasattr(m.accounting, 'live_usage'):
-                            return None
-                        meter = RealtimeUsage(self.registry, digest, Path.home())
-                        attach_usage(meter)
-                        return meter
-
                     m.cloudcli.open_live_usage = open_usage
                     m.cloudcli.attach_live_usage = attach_usage
                     m.cloudcli.requires_budget_abort = lambda: self.registry.admission_balance(digest)[0]
@@ -1088,7 +1105,8 @@ class PublicServer(ThreadingHTTPServer):
     def manage(self, request):
         operation = request.get('action')
         if operation == 'public_status':
-            status = {'enabled': self.public_enabled, 'backend': 'cloudcli' if self.config['cloudcli'] else 'unconfigured',
+            status = {'enabled': self.public_enabled,
+                      'backend': 'faithful' if self.faithful_default else ('cloudcli' if self.config['cloudcli'] else 'unconfigured'),
                       'gatewayRevision': GATEWAY_REVISION,
                       'cloudcliWebAccountConfigured': bool((self.config['cloudcli'] or {}).get('desktopQuestions'))}
             if status['enabled'] and request.get('runtime') is True:
@@ -1100,7 +1118,7 @@ class PublicServer(ThreadingHTTPServer):
         if operation == 'enable_public':
             if request.get('accepted') is not True:
                 raise ValueError(PUBLIC_DISABLED_MESSAGE)
-            if self.config['cloudcli'] is None:
+            if self.config['cloudcli'] is None and not self.faithful_default:
                 raise ValueError(CLOUDCLI_REQUIRED)
             (self.root/PUBLIC_ENABLED).touch(mode=0o600, exist_ok=True)
             return self.manage({'action': 'public_status'})
@@ -1156,6 +1174,26 @@ class PublicServer(ThreadingHTTPServer):
             origin = validate_origin(request.get('origin'))
             atomic_write(self.root/PUBLIC_ORIGIN, origin)
             return self.manage({'action': 'settings'})
+        if operation == 'set_desktop_backend':
+            value = request.get('backend')
+            if value not in (None, '', 'cloudcli', 'faithful'):
+                raise ValueError('请选择有效的网关默认对话后端。')
+            prompt = request.get('system_prompt')
+            if prompt not in (None, '', 'append', 'replace'):
+                raise ValueError('请选择有效的系统提示注入方式。')
+            path = self.root/'config.json'
+            config = json.loads(path.read_text()) if path.exists() else {}
+            if value:
+                config['desktop_backend'] = value
+            else:
+                config.pop('desktop_backend', None)
+            if prompt == 'replace':
+                config['faithfulSystemPrompt'] = 'replace'
+            else:
+                config.pop('faithfulSystemPrompt', None)
+            atomic_write(path, json.dumps(config))
+            return {'desktop_backend': value or None, 'faithful_system_prompt': prompt or None,
+                    'restart_required': True}
         if operation == 'settings':
             bind, port = self.server_address[:2]
             address = ipaddress.ip_address(bind)
@@ -1178,6 +1216,9 @@ class PublicServer(ThreadingHTTPServer):
                       'activation_required':False,
                       'extra_key_notice':premium_notice() if any(key['enabled'] for key in keys) else None,
                       'can_delete_revoked_keys': True, 'key_policy_supported': True,
+                      'backend_selection_supported': True,
+                      'desktop_backend': self.config.get('desktop_backend'),
+                      'faithful_system_prompt': self.config.get('faithfulSystemPrompt'),
                       'project_bindings_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
                       'desktop_policy_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
                       'device_service_problem': device_service_problem(self.config),
@@ -1224,6 +1265,11 @@ class PublicServer(ThreadingHTTPServer):
                         raise ValueError('请至少选择一个允许使用的模型。')
                     models = json.dumps(list(dict.fromkeys(models)), separators=(',', ':'))
                 settings['allowed_models'] = models
+            if 'backend' in request:
+                backend = request['backend']
+                if backend is not None and backend not in ('cloudcli', 'faithful'):
+                    raise ValueError('请选择有效的对话后端。')
+                settings['backend'] = backend
             if 'project_bindings' in request:
                 submitted = request['project_bindings']
                 if not isinstance(submitted, list) or len(submitted) > 16:
@@ -1248,7 +1294,7 @@ class PublicServer(ThreadingHTTPServer):
                         used_projects.add(project_id)
                 settings['project_bindings'] = json.dumps(list(bindings.values()), ensure_ascii=False) if bindings else None
             if operation=='issue':
-                if self.config['cloudcli'] is None:
+                if self.config['cloudcli'] is None and not self.faithful_default:
                     raise ValueError(CLOUDCLI_REQUIRED)
                 if self.devices is None or device_service_problem(self.config):
                     raise ValueError('设备服务尚未就绪，请先在网关设置中运行故障修复。')
@@ -1267,6 +1313,11 @@ class PublicServer(ThreadingHTTPServer):
             return {'models':self.registry.usage(key_id), 'recent':self.registry.recent_requests(key_id)}
         if operation=='update':
             self.registry.update(key_id,note.strip(),rpm,**settings)
+            if 'backend' in settings:
+                # The cached per-key Manager baked in the old backend; rebuild it.
+                with self.lock:
+                    for identity in [i for i in self.accounts if i.startswith(key_id+'-')]:
+                        self.accounts.pop(identity).close()
         elif operation == 'unbind':
             expected = request.get('deviceId')
             if not isinstance(expected, str) or not expected:

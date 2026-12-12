@@ -10,11 +10,11 @@ fi
 
 stage_program() {
     local target=$1
-    for file in desktop_gateway.py server.py management.py gateway_directory.py claude_usage.py pricing.py realtime_usage.py configure_cloudcli.py host_control_mcp.py device_bridge.py device_service.py prompt_review.py codex_bridge.zip; do
+    for file in desktop_gateway.py faithful_desktop.py desktop_tool_bridge.py server.py management.py gateway_directory.py claude_usage.py pricing.py realtime_usage.py configure_cloudcli.py host_control_mcp.py device_bridge.py device_service.py prompt_review.py codex_bridge.zip; do
         [[ -f "$dir/$file" ]] || { printf '缺少 SafeCode 网关组件：%s\n' "$file" >&2; exit 1; }
     done
     install -d -m 755 "$target"
-    install -m 644 "$dir"/{desktop_gateway,server,management,gateway_directory,claude_usage,pricing,realtime_usage,prompt_review}.py "$target/"
+    install -m 644 "$dir"/{desktop_gateway,faithful_desktop,desktop_tool_bridge,server,management,gateway_directory,claude_usage,pricing,realtime_usage,prompt_review}.py "$target/"
     install -m 644 "$dir"/{configure_cloudcli,host_control_mcp,device_bridge,device_service}.py "$target/"
     python3 - "$dir/codex_bridge.zip" "$target" <<'PY'
 import hashlib,sys,zipfile

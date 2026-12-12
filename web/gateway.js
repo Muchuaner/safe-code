@@ -158,6 +158,14 @@ function mountGatewayDashboard(root, route) {
     concurrencyButton.disabled = !snapshot.concurrency_text;
     concurrencyButton.textContent = '处理槽位 ' + slotLabel(snapshot);
     concurrencyButton.title = concurrencyButton.disabled ? '更新 VPS 网关后可调整处理槽位' : '';
+    const backendButton = byId('gateway-backend');
+    const backendSupported = snapshot.backend_selection_supported === true;
+    backendButton.disabled = !backendSupported;
+    backendButton.title = backendSupported ? '' : '更新 VPS 网关后可配置默认后端';
+    const backendState = byId('gateway-backend-state');
+    backendState.hidden = !backendSupported;
+    backendState.textContent = snapshot.desktop_backend === 'faithful' ? '忠实'
+      : snapshot.desktop_backend === 'cloudcli' ? 'CloudCLI' : '未设置';
     byId('metric-keys').textContent = fmt(keys.filter(key => keyState(key) === 'enabled').length);
     byId('metric-keys-detail').textContent = '共 ' + fmt(keys.length) + ' 把密钥';
     byId('metric-requests-label').textContent = stats ? '近 24 小时请求' : '累计请求';
@@ -232,6 +240,7 @@ function mountGatewayDashboard(root, route) {
         const models = cell(row, key.allowed_models ? fmt(key.allowed_models.length) + ' 个模型' : '全部模型');
         if (key.allowed_models) models.title = key.allowed_models.join('、');
         models.append(element('small', key.expires_at ? expiryDateTime.format(key.expires_at * 1000) : '永不过期', 'key-policy-detail'));
+    if (key.backend) models.append(element('small', key.backend === 'faithful' ? '忠实代理' : 'CloudCLI 转发', 'key-policy-detail'));
         cell(row, key.rpm ? fmt(key.rpm) + ' 次/分' : '不限频', 'number');
         const requests = cell(row, fmt(key.requests), 'number');
         if (key.failures != null) requests.title = '失败 ' + fmt(key.failures) + ' 次';
@@ -577,6 +586,7 @@ function mountGatewayDashboard(root, route) {
   }
   const modelPolicy = byId('model-policy');
   const expiryPolicy = byId('expiry-policy');
+  const backendPolicy = byId('backend-policy');
   const expiryInput = byId('key-expiry');
   const modelOptions = byId('allowed-models');
   const editor = byId('key-editor');
@@ -745,6 +755,10 @@ function mountGatewayDashboard(root, route) {
     const policySupported = snapshot.key_policy_supported === true;
     modelPolicy.disabled = expiryPolicy.disabled = !policySupported;
     byId('key-policy-upgrade').hidden = policySupported;
+    const backendSupported = snapshot.backend_selection_supported === true;
+    byId('backend-field').hidden = !backendSupported;
+    backendPolicy.disabled = !backendSupported;
+    backendPolicy.value = key?.backend ?? '';
     modelPolicy.value = key?.allowed_models ? 'selected' : 'all';
     expiryPolicy.value = key?.expires_at ? 'scheduled' : 'never';
     expiryInput.value = key?.expires_at ? localExpiry(key.expires_at) : '';
@@ -975,6 +989,33 @@ function mountGatewayDashboard(root, route) {
       button.disabled = input.disabled = false;
     }
   };
+  byId('gateway-backend').onclick = () => {
+    byId('backend-value').value = snapshot.desktop_backend ?? '';
+    byId('backend-prompt-replace').checked = snapshot.faithful_system_prompt === 'replace';
+    notice('backend-status', '');
+    byId('backend-dialog').showModal();
+  };
+  byId('backend-form').onsubmit = async event => {
+    event.preventDefault();
+    const select = byId('backend-value');
+    const button = byId('save-backend');
+    if (operationPending) return;
+    operationPending = true;
+    button.disabled = select.disabled = true;
+    notice('backend-status', '正在保存…');
+    try {
+      await refreshTask;
+      await manage('set_desktop_backend', {backend: select.value || null,
+        system_prompt: byId('backend-prompt-replace').checked ? 'replace' : null});
+      notice('backend-status', '已保存，重启网关服务后生效。');
+      await refresh(false);
+    } catch (error) {
+      notice('backend-status', error.message, true);
+    } finally {
+      operationPending = false;
+      button.disabled = select.disabled = false;
+    }
+  };
   function resetKeyPage() {
     keyPage = 0;
     renderKeys();
@@ -1057,6 +1098,7 @@ function mountGatewayDashboard(root, route) {
       }
       options.expires_at = expiry;
     }
+    if (!backendPolicy.disabled) options.backend = backendPolicy.value || null;
     void changeKey(async () => {
       const budget = byId('budget');
       if (!budget.disabled) options.budget_cents = budget.value === '' ? null : Math.round(budget.valueAsNumber * 100);

@@ -34,9 +34,12 @@ class RealtimeUsage:
         self.samples = {}
 
     def bind(self, session):
-        with closing(sqlite3.connect(self.auth_db.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
-            row = db.execute('''SELECT provider_session_id,jsonl_path FROM sessions
-                WHERE session_id=? AND provider='claude' ''', (session,)).fetchone()
+        try:
+            with closing(sqlite3.connect(self.auth_db.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+                row = db.execute('''SELECT provider_session_id,jsonl_path FROM sessions
+                    WHERE session_id=? AND provider='claude' ''', (session,)).fetchone()
+        except (sqlite3.Error, OSError):
+            return
         if row is None or not row[0]:
             return
         native, raw_path = row
@@ -49,6 +52,18 @@ class RealtimeUsage:
         matches = {path for path in matches if self.projects in path.parents and path.name == native + '.jsonl'}
         if len(matches) == 1:
             self.native, self.transcript = native, matches.pop()
+
+    def bind_native(self, native):
+        """Bind directly to a CLI session UUID (faithful proxy has no CloudCLI auth.db)."""
+        if not isinstance(native, str) or not re.fullmatch(r'[0-9a-fA-F-]{36}', native):
+            return
+        with self.lock:
+            if self.transcript is not None:
+                return
+            matches = {path.resolve() for path in self.projects.glob('*/' + native + '.jsonl') if path.is_file()}
+            matches = {path for path in matches if self.projects in path.parents and path.name == native + '.jsonl'}
+            if len(matches) == 1:
+                self.native, self.transcript = native, matches.pop()
 
     def poll(self, session, dispatch_ms):
         with self.lock:

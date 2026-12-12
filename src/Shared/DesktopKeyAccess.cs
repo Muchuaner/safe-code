@@ -1721,7 +1721,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             HttpStatusCode.NotFound=>"网关地址上找不到 CloudCLI 模型目录（HTTP 404）。请核对 Key 的签发地址、HTTPS 转发和网关版本。",
             HttpStatusCode.ServiceUnavailable when code=="cloudcli_not_configured" ||
                 message=="请先在当前 VPS 配置 CloudCLI 后端。Safe Code 的 Claude Desktop 接入需要 CloudCLI。"
-                =>"该网关尚未配置 CloudCLI 后端，请通过 Safe Code 的公网网关完成配置。",
+                =>"该网关尚未配置对话后端。请通过 Safe Code 的公网网关配置 CloudCLI，或将网关默认后端设为忠实代理（免 CloudCLI）。",
             HttpStatusCode.ServiceUnavailable when code=="cloudcli_backend_key_rejected"
                 =>"CloudCLI 拒绝了网关保存的后端 API Key。请联系网关管理员在故障修复中重新配置 CloudCLI 授权。",
             HttpStatusCode.ServiceUnavailable when code=="cloudcli_web_auth_unavailable"

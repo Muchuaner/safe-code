@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'feat/**']
+  workflow_dispatch:
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install test dependencies
+        run: python -m pip install cryptography websocket-client
+      - name: Desktop gateway (legacy direct backend)
+        run: python tools/test_desktop_gateway.py
+      - name: CloudCLI gateway
+        run: python tools/test_cloudcli_gateway.py
+      - name: Safe Code public API
+        run: python tools/test_safe_code_api.py
+      - name: Faithful Desktop proxy
+        run: python tools/test_faithful_desktop.py
+
+  dotnet-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build SafeCode.Core
+        run: dotnet build src/SafeCode.Core/SafeCode.Core.csproj --nologo -v q
+      - name: Build SafeCode.Desktop
+        run: dotnet build src/SafeCode.Desktop/SafeCode.Desktop.csproj --nologo -v q

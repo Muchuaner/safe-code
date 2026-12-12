@@ -27,8 +27,8 @@ DIRECTORY = {
 REMOTE_FIELDS = {
     'list': {'details', 'analytics', 'background'}, 'usage': {'id', 'background'},
     'model_catalog': set(), 'refresh_subscription': set(),
-    'issue': {'note', 'rpm', 'budget_cents', 'allowed_models', 'expires_at', 'activation_code'},
-    'update': {'id', 'note', 'rpm', 'budget_cents', 'allowed_models', 'expires_at'},
+    'issue': {'note', 'rpm', 'budget_cents', 'allowed_models', 'expires_at', 'activation_code', 'backend'},
+    'update': {'id', 'note', 'rpm', 'budget_cents', 'allowed_models', 'expires_at', 'backend'},
     'revoke': {'id'}, 'delete': {'id'}, 'set_concurrency': {'concurrency'},
     'set_key_queue': {'enabled'},
     'set_prompt_review': {'enabled', 'provider', 'model', 'deepseek_key', 'language_replacement', 'answer_translation'},
