@@ -943,7 +943,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     }
 
     private sealed record KeyEntry(string Id,string Name,Ticket Remote,bool Authorized,string? HistoryOrganization=null,
-        Dictionary<string, KeyModelUsage>? HiddenUsage=null);
+        Dictionary<string, KeyModelUsage>? HiddenUsage=null,DeviceBinding? Device=null,bool UnbindPending=false);
     private string KeyListPath=>Path.Combine(dataDirectory,"desktop-key-list.state");
     private List<KeyEntry> ReadEntries(bool includeCurrent=true)
     {
@@ -1115,11 +1115,102 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             var item=FindEntry(entries,id);
             if(Configured&&Load().Remote==item.Remote)
                 throw new InvalidOperationException("请先切换到其他 Key 或停用当前接入。");
+            if(item.UnbindPending)
+                throw new InvalidOperationException("Safe Code 正在等待网关确认解绑，解绑完成后可以移除这把 Key。");
+            if(item.Device!=null)
+                throw new InvalidOperationException("请先切回这把 Key，再在接入设置中停用它。");
             entries.Remove(item);
             WriteEntries(entries);
         }
         finally{gate.Release();}
     }
+    // Keep the old profile active until the replacement commits. A bounded
+    // TLS probe can queue cleanup without requiring a response from the gateway.
+    internal async Task SuspendForSwitchAsync(Ticket next,CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            var saved=Configured?Load():null;
+            if(saved==null||saved.Remote==next)return;
+            if(saved.Device!=null)
+            {
+                var origin=new Uri(saved.Remote.Url);
+                bool unbindPending=saved.UnbindPending;
+                if(!unbindPending&&origin.GetLeftPart(UriPartial.Authority)!=new Uri(next.Url).GetLeftPart(UriPartial.Authority))
+                {
+                    unbindPending=!await CheckGatewayHandshakeAsync(origin,Convert.FromHexString(saved.Remote.Pin),ct);
+                    ct.ThrowIfCancellationRequested();
+                }
+                var entries=ReadEntries();
+                int index=entries.FindIndex(entry=>entry.Remote==saved.Remote);
+                entries[index]=entries[index] with {Device=saved.Device,UnbindPending=unbindPending};
+                WriteEntries(entries);
+            }
+            await StopRelayAsync();
+        }
+        finally{gate.Release();}
+    }
+
+    internal async Task RetryParkedUnbindsAsync(CancellationToken ct)
+    {
+        KeyEntry[] pending;
+        await gate.WaitAsync(ct);
+        try
+        {
+            if(!File.Exists(KeyListPath))return;
+            var current=Configured?Load().Remote:null;
+            pending=ReadEntries(includeCurrent:false)
+                .Where(entry=>entry.UnbindPending&&entry.Device!=null&&entry.Remote!=current)
+                .ToArray();
+        }
+        finally{gate.Release();}
+        foreach(var item in pending)
+        {
+            var device=item.Device!;
+            try
+            {
+                if(!await RevokeDeviceAsync(item.Remote,device,ct))continue;
+            }
+            catch(Exception error)when(!ct.IsCancellationRequested&&error is
+                (HttpRequestException or IOException or InvalidOperationException or OperationCanceledException or JsonException))
+            {continue;}
+            await gate.WaitAsync(ct);
+            try{ClearParkedBinding(item.Remote,device);}
+            finally{gate.Release();}
+        }
+    }
+
+    internal async Task RunParkedUnbindRetriesAsync(CancellationToken ct,TimeSpan? interval=null)
+    {
+        using var timer=new PeriodicTimer(interval??TimeSpan.FromMinutes(1));
+        try
+        {
+            while(await timer.WaitForNextTickAsync(ct))
+            {
+                try{await RetryParkedUnbindsAsync(ct);}
+                catch(Exception error)when(error is IOException or UnauthorizedAccessException or CryptographicException or JsonException){}
+            }
+        }
+        catch(OperationCanceledException)when(ct.IsCancellationRequested){}
+    }
+
+    private void ClearParkedBinding(Ticket ticket,DeviceBinding? device=null)
+    {
+        var entries=ReadEntries(includeCurrent:false);
+        int index=entries.FindIndex(entry=>entry.Remote==ticket&&entry.Device!=null&&(device==null||entry.Device==device));
+        if(index<0)return;
+        entries[index]=entries[index] with {Device=null,UnbindPending=false,Authorized=false};
+        WriteEntries(entries);
+    }
+
+    private static async Task<bool> RevokeDeviceAsync(Ticket ticket,DeviceBinding binding,CancellationToken ct)
+    {
+        var result=await DeviceControlAsync(ticket,new{action="revoke",binding.DeviceId,binding.DeviceProof},ct);
+        return result.ValueKind==JsonValueKind.Object&&
+            result.TryGetProperty("revoked",out var revoked)&&revoked.ValueKind==JsonValueKind.True;
+    }
+
     internal async Task<KeyBalance> SavedBalanceAsync(string id,CancellationToken ct)
     {
         Ticket ticket;
@@ -1547,11 +1638,17 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         try
         {
             var previous=Configured?Load():null;
-            if(previous?.UnbindPending==true&&(savedId==""||FindEntry(ReadEntries(),savedId).Remote==previous.Remote))throw new InvalidOperationException(UnbindPendingMessage);
             if(useSaved&&previous==null)throw new InvalidOperationException("没有保存的接入 Key，请输入新的 Key。");
             if(previous!=null&&!replace&&!useSaved)throw new InvalidOperationException("请使用「更换 Key」切换已保存的接入。");
             if(verified==null&&savedId.Length==0&&!useSaved)phase=KeyEnablePhase.Ticket;
             var t=verified?.Remote??(savedId.Length>0?FindEntry(ReadEntries(),savedId).Remote:useSaved?previous!.Remote:Ticket.Parse(code.Trim()));
+            var stored=ReadEntries(includeCurrent:false).FirstOrDefault(entry=>entry.Remote==t);
+            if(previous?.Remote==t&&previous.UnbindPending)throw new InvalidOperationException(UnbindPendingMessage);
+            if(previous?.Remote!=t&&stored?.UnbindPending==true)
+                throw new InvalidOperationException("这把 Key 正在等待旧网关确认解绑。Safe Code 会自动重试，解绑完成后可重新接入。");
+            bool switching=previous!=null&&previous.Remote!=t;
+            if(switching&&previous!.Device!=null&&previous.Remote.Key==t.Key&&new Uri(previous.Remote.Url)==new Uri(t.Url))
+                throw new InvalidOperationException("该网关的 Key 已有设备绑定，请先核对旧绑定再更新证书。");
             bool controlReady=verified?.HostSession==null?device!=null:device!=null&&hostReady?.Invoke()==true;
             if(verified!=null&&(!controlReady||replace!=verified.Replace||useSaved!=verified.UseSaved||
                useSaved&&t!=previous!.Remote))
@@ -1569,11 +1666,11 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     current.MissingWebAccount=missingWebAccount;
                     return Status();
                 }
-                var priorDevice=previous?.Remote==t?previous.Device:null;
+                var priorDevice=previous?.Remote==t?previous.Device:stored?.Device;
                 if(priorDevice?.DeviceId.StartsWith("ssh-",StringComparison.Ordinal)==true)
                 {
                     if(deviceSession!=null&&await deviceSession.CanReuseHostControlForKeyAsync(t,timeout.Token))
-                        return new DeviceSetup(t,replace,useSaved,null,deviceSession);
+                        return new DeviceSetup(t,replace,useSaved,null,deviceSession,Switching:switching);
                     throw new InvalidOperationException("请连接签发此 Key 的 VPS，恢复已授权的本机远程控制。");
                 }
                 // The catalog response can close its TLS connection before device validation.
@@ -1583,7 +1680,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 {
                     if(!available.TryGetProperty("httpsTunnel",out var tunnel)||tunnel.ValueKind!=JsonValueKind.True)
                         throw new InvalidOperationException("此网关尚未支持通过 HTTPS 建立本机远程控制。");
-                    return new DeviceSetup(t,replace,useSaved,priorDevice,Switching:previous!=null&&previous.Remote!=t);
+                    return new DeviceSetup(t,replace,useSaved,priorDevice,Switching:switching);
                 }
                 if(priorDevice!=null)throw new InvalidOperationException("该 Key 的设备授权已不可用，请联系网关管理员。");
                 if(previous?.Device!=null)
@@ -1963,11 +2060,10 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     }
                     try
                     {
-                        var response=await DeviceControlAsync(s.Remote,
-                            new{action="revoke",binding.DeviceId,binding.DeviceProof},ct);
-                        if(response.ValueKind!=JsonValueKind.Object||
-                           !response.TryGetProperty("revoked",out var revoked)||revoked.ValueKind!=JsonValueKind.True)
+                        if(!await RevokeDeviceAsync(s.Remote,binding,ct))
                             return Status("网关返回的解绑确认无效，请核对网关版本后重试。");
+                        try{ClearParkedBinding(s.Remote);}
+                        catch(Exception error)when(error is CryptographicException or JsonException){}
                     }
                     catch(HttpRequestException error) when(error.HttpRequestError==HttpRequestError.SecureConnectionError)
                     {
@@ -2027,13 +2123,14 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     internal async Task StopAsync()
     {
         await gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var current=relay;
-            relay=null;
-            if(current!=null)await current.DisposeAsync().ConfigureAwait(false);
-        }
+        try{await StopRelayAsync().ConfigureAwait(false);}
         finally{gate.Release();}
+    }
+    private async Task StopRelayAsync()
+    {
+        var current=relay;
+        relay=null;
+        if(current!=null)await current.DisposeAsync().ConfigureAwait(false);
     }
     public void Dispose()=>StopAsync().GetAwaiter().GetResult();
 }
