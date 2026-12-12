@@ -2425,7 +2425,12 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           await $('#login-form').onsubmit({preventDefault(){}});
           if($('#workspace-screen').hidden||!$('#developer-preview'))throw new Error('开发预览没有正常进入');
           await sizeRequest;await new Promise(r=>setTimeout(r,460));
-          if(innerWidth!==820||innerHeight!==700||$('#steps .step').getBoundingClientRect().width<=0)throw new Error('工作台窗口大小不正确');
+          const workspaceSize={width:innerWidth,height:innerHeight};
+          const expectedWidth=Math.min(900,screen.availWidth);
+          const expectedHeight=Math.min(isMac?700:740,screen.availHeight);
+          // Allow for device-pixel rounding when WebView2 uses fractional display scaling.
+          if(Math.abs(innerWidth-expectedWidth)>1||Math.abs(innerHeight-expectedHeight)>1||
+             $('#steps .step').getBoundingClientRect().width<=0)throw new Error('工作台窗口大小不正确');
           const meters=$$('#server-resources meter');
           if(meters.length!==3||meters.some(m=>m.hasAttribute('value')))throw new Error('离线预览的资源读数未清空');
           if(config.resourceSample)setResources(config.resourceSample);
@@ -2452,7 +2457,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           if(selected?.port!==2222)throw new Error('未选中不同端口的服务器');
           switchMode('maintenance');if($('#maintenance-panel').hidden)throw new Error('维护模式不可见');
           await new Promise(r=>setTimeout(r,460));await native('acceptance.capture',{tag:'maintenance'});
-          await native('acceptance.done',{success:true,developerPreview:true,noServer:true,compactConnection:true,savedServerSelection:true,sidebarOffsets,footerHeight,resourcePercentages});
+          await native('acceptance.done',{success:true,developerPreview:true,noServer:true,compactConnection:true,savedServerSelection:true,workspaceSize,sidebarOffsets,footerHeight,resourcePercentages});
         }catch(error){await native('acceptance.done',{success:false,error:error.message});}return;
       }
 
