@@ -2780,6 +2780,20 @@ class CloudCLIGatewayTests(unittest.TestCase):
                         self.assertIn(f'`{workspace}`', text)
                     self.assertTrue(text.replace('测试机', '').replace(path, '').isascii())
 
+    def test_ssh_workspace_guidance_asks_for_previewable_links_to_delivered_media(self):
+        examples = {'Windows': '`![clip.mp4](<D:/Videos/clip.mp4>)`',
+                    'macOS': '`![clip.mp4](</Users/name/Movies/clip.mp4>)`'}
+        for system, example in examples.items():
+            for workspace in ('/example/project', None):
+                with self.subTest(system=system, workspace=workspace):
+                    text = gateway.CloudCliBackend.ssh_workspace_instruction(
+                        'Example', system, workspace, 'ssh -F /example/config test-device')
+                    guidance = text.rsplit('\n\n', 1)[1]
+                    self.assertTrue(guidance.startswith('When your reply delivers an image or video file'))
+                    self.assertIn(example, guidance)
+                    self.assertEqual('forward slashes' in guidance, system == 'Windows')
+                    self.assertIn('Link only files that exist on that computer', guidance)
+
     def test_ssh_prompt_uses_the_private_bridge_alias_for_an_authorized_project(self):
         workspace = '/Users/example/Desktop'
         self.config['hostControl'] = {'clientId': CLIENT_ID, 'workspace': workspace, 'deviceName': 'Example Mac',
