@@ -142,13 +142,13 @@ def test_gateway_activation():
             page.locator('#refresh').click()
             expect(page.locator('#refresh')).to_be_enabled()
             assert page.evaluate('window.usageLookups') == 1
-            quota.get_by_role('button', name='查询 Claude 用量').click()
+            page.get_by_role('button', name='查询订阅用量').click()
             page.wait_for_function('window.usageLookups === 2')
             page.evaluate("""window.subscriptionFixture = {
                 state: 'unavailable', code: 'claude_usage_plugin_missing',
                 reason: '请在 CloudCLI 中安装 Claude Usage 插件。', windows: {}
             }""")
-            quota.get_by_role('button', name='查询 Claude 用量').click()
+            page.get_by_role('button', name='查询订阅用量').click()
             expect(quota.get_by_role('status')).to_have_text('请在 CloudCLI 中安装 Claude Usage 插件。')
             expect(quota.locator('[data-limit="five_hour"]')).to_be_hidden()
             expect(quota.locator('[data-reset="five_hour"]')).to_be_hidden()
@@ -159,7 +159,7 @@ def test_gateway_activation():
                 windows: {five_hour: {used: 36, resets_at: Date.parse('2026-12-08T09:30:00-08:00')/1000},
                           seven_day: {used: 10, resets_at: Date.parse('2026-12-13T22:00:00+09:00')/1000}}
             }""")
-            quota.get_by_role('button', name='查询 Claude 用量').click()
+            page.get_by_role('button', name='查询订阅用量').click()
             expect(quota.get_by_role('status', include_hidden=True)).to_be_hidden()
             expect(quota.locator('[data-limit="five_hour"]')).to_have_text('64%')
             expect(quota.locator('[data-limit="seven_day"]')).to_have_text('90%')
@@ -177,7 +177,7 @@ def test_gateway_activation():
             }""")
 
             page.evaluate("window.subscriptionFixture.windows.five_hour.resets_at=Date.now()/1000-1")
-            quota.get_by_role('button', name='查询 Claude 用量').click()
+            page.get_by_role('button', name='查询订阅用量').click()
             expect(quota.locator('[data-reset="five_hour"]')).to_be_hidden()
             expect(quota.locator('[data-reset="seven_day"]')).to_be_visible()
             page.evaluate('delete window.subscriptionFixture')
