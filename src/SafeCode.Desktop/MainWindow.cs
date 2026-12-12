@@ -24,6 +24,7 @@ public sealed class MainWindow : Window
     private int maintenanceOperations;
     private readonly CancellationTokenSource lifetime = new();
     private SshSession? session;
+    private readonly WorkspaceSessions backgroundSessions = new();
     private CancellationTokenSource? connecting;
     private bool connectionPending;
     private (string Token,HostKeyInfo Key)? pendingHostTrust;
@@ -37,6 +38,7 @@ public sealed class MainWindow : Window
     private string activeStep = "";
     private bool deploying;
     private GatewayWindow? gatewayWindow;
+    private DesktopKeyAccess.ManagementTarget? openIssuer;
     private (SshSession Session,int Generation,bool Enabled,string Outcome)? gatewayObservation;
     private bool closingApproved;
     private bool exitRequested,exitInProgress;
@@ -93,7 +95,7 @@ public sealed class MainWindow : Window
             "connecting" => (535, 106, 535, 106),
             "failed" => (535, 173, 535, 173),
             "identity" => (520, 390, 520, 390),
-            "api" => (720, 600, 660, 535),
+            "api" => (720, 780, 660, 535),
             _ => wide ? (900, 740, 820, 720) : (360, 536, 360, 536)
         };
         var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
@@ -234,7 +236,7 @@ public sealed class MainWindow : Window
                 if(closingApproved)Close();
                 return;
             }
-            claudeBridge?.Dispose();hostControl?.Dispose();mountTray?.Dispose();integrationTimer.Stop();logTimer.Stop();lifetime.Cancel();services.Dispose();clients.Dispose();session?.Dispose();browser.Dispose();
+            claudeBridge?.Dispose();hostControl?.Dispose();mountTray?.Dispose();integrationTimer.Stop();logTimer.Stop();lifetime.Cancel();services.Dispose();clients.Dispose();session?.Dispose();backgroundSessions.Dispose();browser.Dispose();
         };
     }
     private async void LoadMainPage(object sender, RoutedEventArgs e)
@@ -571,7 +573,8 @@ public sealed class MainWindow : Window
             else if(target.HostControlStatus.State!="connected")
                 await target.MaintainHostControlForChatAsync(ct);
             var leaseReady=target.CaptureVerifiedHostControl();
-            bool HostReady()=>ReferenceEquals(session,target)&&control.IsEnabledFor(target)&&leaseReady();
+            // A workspace switch does not change the Key's verified host or SSH lease.
+            bool HostReady()=>control.IsEnabledFor(target)&&leaseReady();
             string hostname=Environment.MachineName.Length<=48?Environment.MachineName:Environment.MachineName[..48];
             phase=KeyEnablePhase.DeviceRegistration;
             var binding=await target.BindPublicGatewayHostAsync(setup.Remote,hostname,ct);
@@ -717,7 +720,8 @@ public sealed class MainWindow : Window
                         return await repairSession.CleanupPublicGatewayAsync(lifetime.Token);
                     return await repairSession.RepairPublicGatewayAsync(
                     args.TryGetProperty("reinstallCloudCLI",out var reinstallCloud) && reinstallCloud.ValueKind==JsonValueKind.True,lifetime.Token,
-                    args.TryGetProperty("useBundled",out var repairBundled) && repairBundled.ValueKind==JsonValueKind.True);}
+                    args.TryGetProperty("useBundled",out var repairBundled) && repairBundled.ValueKind==JsonValueKind.True,
+                    args.TryGetProperty("updateManagedCloudCLI",out var updateCloud) && updateCloud.ValueKind==JsonValueKind.True);}
                 finally{deploying=false;activeStep="";}
             case "safeCodeApi.enablePublic":
                 if (!args.TryGetProperty("accepted", out var publicAccepted) || publicAccepted.ValueKind != JsonValueKind.True)
@@ -726,17 +730,22 @@ public sealed class MainWindow : Window
                 return await RequireGatewaySession().EnablePublicGatewayAsync(lifetime.Token);
             case "window.gateway.open":
                 bool fromApiAccess = args.TryGetProperty("fromApiAccess", out var apiGateway) && apiGateway.ValueKind == JsonValueKind.True;
-                var gatewaySession = RequireGatewaySession(fromApiAccess);
-                if (fromApiAccess) await KeyAccess.RequireManagementGatewayAsync(gatewaySession, lifetime.Token);
-                else await gatewaySession.RequirePublicGatewayAsync(lifetime.Token);
-                if(exitInProgress||installingUpdate||!ReferenceEquals(gatewaySession,RequireGatewaySession(fromApiAccess)))
+                var workspace = RequireGatewaySession(fromApiAccess);
+                DesktopKeyAccess.ManagementTarget? issuer = null;
+                if (fromApiAccess) issuer = await KeyAccess.RequireManagementGatewayAsync(workspace, backgroundSessions, lifetime.Token);
+                else await workspace.RequirePublicGatewayAsync(lifetime.Token);
+                if(exitInProgress||installingUpdate||!ReferenceEquals(workspace,RequireGatewaySession(fromApiAccess)))
                     throw new InvalidOperationException("SSH 会话已变更，请重新打开网关管理。");
+                if(gatewayWindow!=null && ((openIssuer!=null)!=fromApiAccess ||
+                   (openIssuer!=null && (!openIssuer.IsCurrent() || !ReferenceEquals(openIssuer.Session,issuer?.Session)))))
+                    throw new InvalidOperationException("请先关闭已打开的网关管理窗口，再从当前入口打开。");
                 if(gatewayWindow!=null){gatewayWindow.Activate();return true;}
+                var gatewaySession = issuer?.Session ?? workspace;
                 var gateway=new GatewayWindow(browser.CoreWebView2.Environment, options=>
                 {
                     Task<JsonElement> ManageAsync()
                     {
-                        if(installingUpdate||!ReferenceEquals(gatewaySession,RequireGatewaySession()))
+                        if(installingUpdate||!ReferenceEquals(workspace,RequireGatewaySession())||issuer?.IsCurrent()==false)
                             throw new InvalidOperationException("SSH 会话已变更，请重新打开网关管理。");
                         var request=options.Deserialize<Dictionary<string,JsonElement>>()!;
                         return gatewaySession.ManagePublicGatewayAsync(request,lifetime.Token);
@@ -745,7 +754,8 @@ public sealed class MainWindow : Window
                     return diagnostic==null?ManageAsync():RunWithDiagnosticAsync(diagnostic,ManageAsync,DiagnosticTrace.IsBackgroundOperation(diagnostic,options));
                 }){Owner=this,Icon=Icon};
                 gatewayWindow=gateway;
-                gateway.Closed+=(_,_)=>gatewayWindow=null;
+                openIssuer=issuer;
+                gateway.Closed+=(_,_)=>{gatewayWindow=null;openIssuer=null;};
                 gateway.Show();
                 return true;
             case "claudeDesktop.language": return await WindowsClaudeDesktop.LanguageAsync(
@@ -755,13 +765,17 @@ public sealed class MainWindow : Window
             case "codex.open": return WindowsClients.OpenCodex();
             case "bridge.copy-config": if(claudeBridge==null)throw new InvalidOperationException("请先启动适配器。");Clipboard.SetText(claudeBridge.Configuration);return true;
             case "bridge.copy-key": if(claudeBridge==null)throw new InvalidOperationException("请先启动适配器。");Clipboard.SetText(claudeBridge.Token);return true;
-            case "host.status": hostControl??=new WindowsHostControl(dataDirectory);return keyDeviceTunnel?.Status(hostControl.Enabled)??hostControl.Status;
+            case "host.status":
+                if(HostControlOnOtherServer)return new HostControlStatus(false,"disabled","","","本机控制正由另一台服务器使用，请先切回该服务器。");
+                hostControl??=new WindowsHostControl(dataDirectory);return keyDeviceTunnel?.Status(hostControl.Enabled)??hostControl.Status;
             case "host.enable":
+                if(HostControlOnOtherServer)throw new InvalidOperationException("本机控制正由另一台服务器使用，请先切回该服务器。");
                 if(!args.TryGetProperty("riskAccepted",out var risk)||!risk.GetBoolean())throw new InvalidOperationException("请先阅读并确认本机远程控制权限说明。");
                 if(deploying)throw new InvalidOperationException("请等待当前操作完成。");
                 hostControl??=new WindowsHostControl(dataDirectory);deploying=true;activeStep="host_enable";
                 try{return await hostControl.EnableAsync(RequireSession(),Read("alias"),lifetime.Token);}finally{deploying=false;activeStep="";}
             case "host.disable":
+                if(HostControlOnOtherServer)throw new InvalidOperationException("本机控制正由另一台服务器使用，请先切回该服务器。");
                 if(deploying)throw new InvalidOperationException("请等待当前操作完成。");
                 if(keyDeviceTunnel!=null)
                 {
@@ -812,7 +826,9 @@ public sealed class MainWindow : Window
                 return remembered!=null&&(claudeBridge?.Preference.Matches(remembered)==true||SshSession.CanResumePublicGateway(dataDirectory,remembered))?remembered:null;
             case "login.restoreAvailable": return LocalSecrets.HasSavedLogin;
             case "login.load": case "login.restoreSaved": return LocalSecrets.Load();
-            case "login.servers": return LocalSecrets.Login.List();
+            case "login.servers": return LocalSecrets.Login.List(backgroundSessions.IsConnected);
+            case "login.note":
+                return LocalSecrets.Login.SetNote(Read("host"), Read("username"), args.GetProperty("port").GetInt32(), Read("note"));
             case "connection.info": return session==null?null:new{host=session.Host,port=session.Port,username=session.LoginUsername};
             case "connection.reauthenticate":
                 if(deploying||connectionPending||maintenanceOperations>1)throw new InvalidOperationException("请等待当前操作完成后更新登录密码。");
@@ -855,8 +871,9 @@ public sealed class MainWindow : Window
                 _ = Dispatcher.BeginInvoke(() => Close()); return true;
             case "connection.cancel": connecting?.Cancel();pendingHostTrust=null;return true;
             case "connection.disconnect":
-                if (args.TryGetProperty("switching", out var switching) && switching.ValueKind == JsonValueKind.True &&
-                    (session?.HasMounts == true || WorkspaceHostControlEnabled || claudeBridge?.Running == true))
+                bool keepSession = args.TryGetProperty("switching", out var switching) && switching.ValueKind == JsonValueKind.True;
+                if (keepSession &&
+                    (session?.HasMounts == true || BlocksWorkspaceSwitch || claudeBridge?.Running == true))
                     throw new InvalidOperationException("请先停用本机控制和正在运行的本机通道，并安全卸载目录，再切换服务器。");
                 if(connectionPending||deploying||maintenanceOperations>0||gatewayWindow?.Busy==true)
                     throw new InvalidOperationException("请等待当前操作完成后再退出登录。");
@@ -865,12 +882,20 @@ public sealed class MainWindow : Window
                 {
                     if(session is {HasMounts:true} mounted)await mounted.UnmountAsync(lifetime.Token);
                     if(claudeBridge?.Running==true)await claudeBridge.StopAsync(lifetime.Token,suspend:true);
-                    if(keyAccess?.ReusesHostControl==true)await keyAccess.StopAsync();
-                    if(WorkspaceHostControlEnabled)await hostControl!.DisableAsync(lifetime.Token);
+                    if(!keepSession && WorkspaceHostControlEnabled && !HostControlOnOtherServer)
+                    {
+                        if(keyAccess?.ReusesHostControl==true)await keyAccess.StopAsync();
+                        await hostControl!.DisableAsync(lifetime.Token);
+                        keyStartedHost=null;
+                    }
                     gatewayWindow?.Close();
                     clients.CloseServerClients();
-                    if(session is {} disconnected)await Task.Run(disconnected.Dispose);
-                    session=null;pendingHostTrust=null;gatewayObservation=null;keyStartedHost=null;
+                    if(session is {} leaving)
+                    {
+                        if(keepSession) backgroundSessions.Park(leaving);
+                        else await Task.Run(leaving.Dispose);
+                    }
+                    session=null;pendingHostTrust=null;gatewayObservation=null;
                     return true;
                 }
                 finally{exitInProgress=false;}
@@ -881,26 +906,39 @@ public sealed class MainWindow : Window
                 string noticePath=Path.Combine(dataDirectory,"notice-accepted-v2");bool noticeAccepted=File.Exists(noticePath)||services.NoticeWasConfirmed;if(noticeAccepted&&!File.Exists(noticePath))File.WriteAllText(noticePath,DateTimeOffset.UtcNow.ToString("O"));return new{accepted=noticeAccepted};
             case "notice.accept": File.WriteAllText(Path.Combine(dataDirectory,"notice-accepted-v2"),DateTimeOffset.UtcNow.ToString("O"));return true;
             case "connect":
-                if(deploying||maintenanceOperations>0||session?.HasMounts==true||WorkspaceHostControlEnabled||claudeBridge?.Running==true)throw new InvalidOperationException("请先完成任务、停用本机控制，并安全卸载目录，再更换连接。");
+                if(deploying||maintenanceOperations>0||session?.HasMounts==true||BlocksWorkspaceSwitch||claudeBridge?.Running==true)throw new InvalidOperationException("请先完成任务、停用本机控制，并安全卸载目录，再更换连接。");
                 if(connectionPending)throw new InvalidOperationException("连接正在处理中，请稍候。");
                 if(gatewayWindow?.Busy==true)throw new InvalidOperationException("请等待当前密钥操作完成。");
                 gatewayWindow?.Close();
                 connectionPending=true;try{connecting?.Dispose();connecting=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-                if (session is not null)
-                {
-                    clients.CloseServerClients();
-                    session.Dispose();
-                }
-                session = new SshSession(dataDirectory);
-                session.Log += text => {if(IsAcceptance)File.AppendAllText(arguments[2]+".stage.log","SSH "+text+"\n");QueueLog(activeStep,text);};
-                session.DirectoryLog+=text=>QueueLog("folder",text);
+                    if(session != null)
+                    {
+                        if(session.HasHostControl)throw new InvalidOperationException("请先通过「切换服务器」保留原有控制通道。");
+                        clients.CloseServerClients();
+                        session.Dispose();
+                        session=null;
+                    }
                     var loginHost = Read("host");
                     var loginUser = Read("username");
                     int sshPort = args.TryGetProperty("port", out var port) ? port.GetInt32() : 22;
-                    var settings = args.TryGetProperty("savedProfile", out var savedProfile) && savedProfile.ValueKind == JsonValueKind.True
+                    bool useSaved = args.TryGetProperty("savedProfile", out var savedProfile) && savedProfile.ValueKind == JsonValueKind.True;
+                    var settings = useSaved
                         ? LocalSecrets.Login.Find(loginHost, loginUser, sshPort)
                         : new ConnectionSettings(loginHost, loginUser, Read("password"), sshPort);
-                    var current=session;var server=await Task.Run(()=>current.ConnectAsync(settings,host=>acceptanceFingerprint!=null&&acceptanceFingerprint==host.Fingerprint,connecting.Token),connecting.Token);
+                    var pooled = await backgroundSessions.TakeAsync(settings, useSaved, connecting.Token);
+                    var currentSession = session = pooled ?? new SshSession(dataDirectory);
+                    if (pooled == null)
+                    {
+                        currentSession.Log += line =>
+                        {
+                            if (!ReferenceEquals(session, currentSession)) return;
+                            if(IsAcceptance) File.AppendAllText(arguments[2]+".stage.log","SSH "+line+"\n");
+                            QueueLog(activeStep,line);
+                        };
+                        currentSession.DirectoryLog+=line=>{if(ReferenceEquals(session,currentSession))QueueLog("folder",line);};
+                    }
+                    var server = pooled?.Server ?? await Task.Run(()=>currentSession.ConnectAsync(settings,
+                        host=>acceptanceFingerprint!=null&&acceptanceFingerprint==host.Fingerprint,connecting.Token),connecting.Token);
                     pendingHostTrust=null;
                     var gatewayWarnings=new List<string>();
                     try{LocalSecrets.Save(settings);}
@@ -913,17 +951,17 @@ public sealed class MainWindow : Window
                         deploying=true;
                         try
                         {
-                            if(claudeBridge?.Preference is {} bridgePreference&&bridgePreference.Matches(current))
+                            if(claudeBridge?.Preference is {} bridgePreference&&bridgePreference.Matches(currentSession))
                             {
                                 using var restoreDeadline = CancellationTokenSource.CreateLinkedTokenSource(connecting.Token);
                                 restoreDeadline.CancelAfter(TimeSpan.FromSeconds(90));
-                                try{await RunWithDiagnosticAsync("codex_bridge_restore",()=>claudeBridge.StartAsync(current,bridgePreference.LocalPort,bridgePreference.Model,bridgePreference.Writable,restoreDeadline.Token),background:true);}catch(Exception error){gatewayWarnings.Add("Codex 网关恢复失败："+ConnectionErrors.DescribeOperation(error));}
+                                try{await RunWithDiagnosticAsync("codex_bridge_restore",()=>claudeBridge.StartAsync(currentSession,bridgePreference.LocalPort,bridgePreference.Model,bridgePreference.Writable,restoreDeadline.Token),background:true);}catch(Exception error){gatewayWarnings.Add("Codex 网关恢复失败："+ConnectionErrors.DescribeOperation(error));}
                             }
                         }
                         finally{deploying=false;}
                     }
                     connecting.Token.ThrowIfCancellationRequested();
-                    return new{ready=true,server,gatewayWarnings};
+                    return new{ready=true,server,gatewayWarnings,reused=pooled!=null};
                 }catch(HostTrustRequiredException error){string token=Guid.NewGuid().ToString("N");pendingHostTrust=(token,error.Key);return new{requiresTrust=true,token,key=error.Key};}
                 catch(Exception error){
                     pendingHostTrust=null;
@@ -978,6 +1016,8 @@ public sealed class MainWindow : Window
                 try{return await Task.Run(()=>RequireSession().RequestAsync<ServerInfo>("cloud",null,lifetime.Token));}finally{deploying=false;activeStep="";}
             case "cloud.login":
                 return await RequireSession().ReadCloudCliLoginAsync(lifetime.Token);
+            case "codexLogin.status" or "codexLogin.start" or "codexLogin.wait" or "codexLogin.cancel":
+                return await RequireSession().CodexLoginAsync(operation,Read("attempt"),lifetime.Token);
             case "cloud.open":
                 var cloudSession = RequireSession();
                 if (cloudSession.Server?.CloudReady != true) throw new InvalidOperationException("请先安装 CloudCLI。");
@@ -1049,6 +1089,10 @@ public sealed class MainWindow : Window
             while(logQueue.Count>1000)logQueue.Dequeue();
         }
     }
+    private bool HostControlOnOtherServer => WorkspaceHostControlEnabled &&
+        (session == null || hostControl?.IsEnabledFor(session) != true);
+    private bool BlocksWorkspaceSwitch => WorkspaceHostControlEnabled && !HostControlOnOtherServer &&
+        keyAccess?.ReusesHostControl != true;
     private bool WorkspaceHostControlEnabled => keyDeviceTunnel == null && hostControl?.Enabled == true;
     private SshSession RequireGatewaySession(bool fromApiAccess = false) => !connectionPending && session?.Server != null
         ? session : throw new InvalidOperationException(fromApiAccess ? DesktopKeyAccess.ManagementLoginRequired : "请先连接服务器。");

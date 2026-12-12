@@ -28,13 +28,14 @@ internal sealed class MacBackend : IDisposable
     private readonly ConcurrentDictionary<string,DiagnosticTrace> traces=new();
     private readonly ConcurrentDictionary<int,Task> tasks=new();
     private SshSession? session;
+    private readonly WorkspaceSessions backgroundSessions = new();
     private DesktopKeyAccess? keyAccess;
     private DesktopKeyAccess.DeviceSetup? pendingKeyDevice;
     private MacDeviceTunnel? keyDeviceTunnel;
     private SshSession? keyStartedHost;
     private MacHostControl? hostControl;
     private CancellationTokenSource? connecting,browsing;
-    private sealed record GatewayContext(SshSession Session, string Token);
+    private sealed record GatewayContext(SshSession Workspace, string Token, DesktopKeyAccess.ManagementTarget? Issuer);
     private GatewayContext? gatewayContext;
     private sealed record GatewayObservation(SshSession Session,int Generation,bool Enabled,string Outcome);
     private GatewayObservation? gatewayObservation;
@@ -53,7 +54,7 @@ internal sealed class MacBackend : IDisposable
             var task=Task.Run(()=>RespondAsync(line));tasks[key]=task;_=task.ContinueWith(completed=>tasks.TryRemove(key,out _));
         }
         // Native app normally calls app.shutdown first. Pipe loss stops all loopback tunnels immediately.
-        lifetime.Cancel();session?.Dispose();await Task.WhenAll(tasks.Values.Append(statusUpdates));
+        lifetime.Cancel();session?.Dispose();backgroundSessions.Dispose();await Task.WhenAll(tasks.Values.Append(statusUpdates));
     }
     private async Task RespondAsync(string line)
     {
@@ -216,7 +217,8 @@ internal sealed class MacBackend : IDisposable
             if(!control.Enabled){await control.EnableAsync(target,control.DefaultAlias,ct);startedHere=true;}
             else if(target.HostControlStatus.State!="connected")await target.MaintainHostControlForChatAsync(ct);
             var leaseReady=target.CaptureVerifiedHostControl();
-            bool HostReady()=>ReferenceEquals(session,target)&&control.IsEnabledFor(target)&&leaseReady();
+            // A workspace switch does not change the Key's verified host or SSH lease.
+            bool HostReady()=>control.IsEnabledFor(target)&&leaseReady();
             string hostname=Environment.MachineName.Length<=48?Environment.MachineName:Environment.MachineName[..48];
             phase=KeyEnablePhase.DeviceRegistration;
             var binding=await target.BindPublicGatewayHostAsync(setup.Remote,hostname,ct);
@@ -272,6 +274,8 @@ internal sealed class MacBackend : IDisposable
                 finally{await StopKeyDeviceAsync();}
                 if(hostControl?.Enabled==true)await hostControl.SuspendAsync(ct);
                 if(session?.HasMounts==true)await session.UnmountAsync(ct);
+                backgroundSessions.Dispose();
+                session?.Dispose();session=null;
                 return true;
             case "mount.reconnect":
                 if(session is {HasMounts:true} mountSession)
@@ -370,36 +374,52 @@ internal sealed class MacBackend : IDisposable
                 if (!Flag("accepted")) throw new InvalidOperationException("请先确认故障修复范围。");
                 step="gateway_repair";
                 if (Flag("cleanup")) return await RequireGatewaySession().CleanupPublicGatewayAsync(ct);
-                return await RequireGatewaySession().RepairPublicGatewayAsync(Flag("reinstallCloudCLI"),ct,Flag("useBundled"));
+                return await RequireGatewaySession().RepairPublicGatewayAsync(Flag("reinstallCloudCLI"),ct,Flag("useBundled"),
+                    Flag("updateManagedCloudCLI"));
             case "safeCodeApi.enablePublic":
                 if (!Flag("accepted")) throw new InvalidOperationException("请先点击公网网关的「启用」。");
                 return await RequireGatewaySession().EnablePublicGatewayAsync(ct);
             case "safeCodeApi.context":
                 bool fromApiAccess = Flag("fromApiAccess");
                 var currentGatewaySession = RequireGatewaySession(fromApiAccess);
-                if (fromApiAccess) await KeyAccess().RequireManagementGatewayAsync(currentGatewaySession, ct);
+                DesktopKeyAccess.ManagementTarget? issuer = null;
+                if (fromApiAccess) issuer = await KeyAccess().RequireManagementGatewayAsync(currentGatewaySession, backgroundSessions, ct);
                 else await currentGatewaySession.RequirePublicGatewayAsync(ct);
                 if (!ReferenceEquals(currentGatewaySession, RequireGatewaySession(fromApiAccess)))
                     throw new InvalidOperationException("SSH 会话已变更，请重新打开网关管理。");
-                var context = new GatewayContext(currentGatewaySession, Guid.NewGuid().ToString("N"));
+                if (Read("previous") is { Length: > 0 } previous &&
+                    (gatewayContext is not { } prior || prior.Token != previous || prior.Issuer?.IsCurrent() == false ||
+                     !ReferenceEquals(prior.Issuer?.Session, issuer?.Session)))
+                    throw new InvalidOperationException("网关已变更，请关闭原来的网关管理窗口后重试。");
+                var context = new GatewayContext(currentGatewaySession, Guid.NewGuid().ToString("N"), issuer);
                 gatewayContext = context;
                 return context.Token;
             case "safeCodeApi.manage":
                 var gatewaySession = RequireGatewaySession();
                 var bound = gatewayContext;
-                if (bound == null || !ReferenceEquals(gatewaySession, bound.Session) || Read("context") != bound.Token)
+                if (bound == null || !ReferenceEquals(gatewaySession, bound.Workspace) || Read("context") != bound.Token ||
+                    bound.Issuer?.IsCurrent() == false)
                     throw new InvalidOperationException("SSH 会话已变更，请重新打开网关管理。");
                 var request=args.Deserialize<Dictionary<string,JsonElement>>()!;
                 request.Remove("context"); // The verified window token is local to the Mac backend.
-                return await gatewaySession.ManagePublicGatewayAsync(request,ct);
+                return await (bound.Issuer?.Session ?? gatewaySession).ManagePublicGatewayAsync(request,ct);
             case "codex.open":return await MacClients.OpenLocalClientAsync("Codex",ct);
-            case "claudeDesktop.prepare":return await KeyAccess().PrepareLaunchAsync(ct,syncHistory:Flag("syncHistory"));
-            case "host.status":return keyDeviceTunnel?.Status(hostControl?.Enabled==true)??hostControl?.Status??new(false,"disabled","","","未启用；需先开启 macOS 系统远程登录");
+            case "claudeDesktop.prepare":
+                var launchAccess = KeyAccess();
+                var ready = await launchAccess.PrepareLaunchAsync(ct,syncHistory:Flag("syncHistory"));
+                // Older native clients expect this response shape. Never stage or redirect the app.
+                if (Flag("nativeLaunch")) return new { ready, appPath=Read("application") };
+                return ready;
+            case "host.status":
+                if(HostControlOnOtherServer)return new HostControlStatus(false,"disabled","","","本机控制正由另一台服务器使用，请先切回该服务器。");
+                return keyDeviceTunnel?.Status(hostControl?.Enabled==true)??hostControl?.Status??new(false,"disabled","","","未启用；需先开启 macOS 系统远程登录");
             case "host.enable":
+                if(HostControlOnOtherServer)throw new InvalidOperationException("本机控制正由另一台服务器使用，请先切回该服务器。");
                 if(!Flag("riskAccepted"))throw new InvalidOperationException("请先阅读并确认本机远程控制权限说明。");
                 if(keyDeviceTunnel!=null||pendingKeyDevice!=null)throw new InvalidOperationException("请先完成或取消当前 Key 的本机授权。");
                 hostControl??=new(directory);return await hostControl.EnableAsync(RequireSession(),Read("alias","mac"),ct);
             case "host.disable":
+                if(HostControlOnOtherServer)throw new InvalidOperationException("本机控制正由另一台服务器使用，请先切回该服务器。");
                 if(connectionPending!=0)throw new InvalidOperationException("请等待当前服务器连接完成。");
                 if(keyDeviceTunnel!=null)
                 {
@@ -447,7 +467,9 @@ internal sealed class MacBackend : IDisposable
                     &&hostControl?.CanResume(remembered)==true;
                 return remembered!=null&&(resumeHost||SshSession.CanResumePublicGateway(directory,remembered))?remembered:null;
             case "login.load":case "login.restoreSaved":return LocalSecrets.IsUnlocked?LocalSecrets.Load():null;
-            case "login.servers": return LocalSecrets.Login.List();
+            case "login.servers": return LocalSecrets.Login.List(backgroundSessions.IsConnected);
+            case "login.note":
+                return LocalSecrets.Login.SetNote(Read("host"), Read("username"), args.GetProperty("port").GetInt32(), Read("note"));
             case "connection.info":return session==null?null:new{host=session.Host,port=session.Port,username=session.LoginUsername};
             case "connection.reauthenticate":
                 if(connectionPending!=0)throw new InvalidOperationException("请等待当前连接完成。");
@@ -463,18 +485,27 @@ internal sealed class MacBackend : IDisposable
             case "notice.accept":File.WriteAllText(Path.Combine(directory,"notice-accepted-v2"),DateTimeOffset.UtcNow.ToString("O"));return true;
             case "connection.cancel":connecting?.Cancel();challenge=null;return true;
             case "connection.disconnect":
-                if (args.TryGetProperty("switching", out var switching) && switching.ValueKind == JsonValueKind.True &&
-                    (session?.HasMounts == true || WorkspaceHostControlEnabled))
+                bool keepSession = args.TryGetProperty("switching", out var switching) && switching.ValueKind == JsonValueKind.True;
+                if (keepSession &&
+                    (session?.HasMounts == true || BlocksWorkspaceSwitch))
                     throw new InvalidOperationException("请先停用本机控制，并安全卸载目录，再切换服务器。");
                 if(activeMutations>0||Interlocked.CompareExchange(ref connectionPending,1,0)!=0)
                     throw new InvalidOperationException("请等待当前操作完成后再退出登录。");
                 try
                 {
                     if(session is {HasMounts:true} mounted)await mounted.UnmountAsync(ct);
-                    if(keyAccess?.ReusesHostControl==true)await keyAccess.StopAsync();
-                    if(WorkspaceHostControlEnabled)await hostControl!.DisableAsync(ct);
-                    session?.Dispose();
-                    session=null;challenge=null;gatewayContext=null;gatewayObservation=null;keyStartedHost=null;
+                    if(!keepSession && WorkspaceHostControlEnabled && !HostControlOnOtherServer)
+                    {
+                        if(keyAccess?.ReusesHostControl==true)await keyAccess.StopAsync();
+                        await hostControl!.DisableAsync(ct);
+                        keyStartedHost=null;
+                    }
+                    if(session is {} leaving)
+                    {
+                        if(keepSession) backgroundSessions.Park(leaving);
+                        else await Task.Run(leaving.Dispose);
+                    }
+                    session=null;challenge=null;gatewayContext=null;gatewayObservation=null;
                     return true;
                 }
                 finally{Interlocked.Exchange(ref connectionPending,0);}
@@ -482,19 +513,37 @@ internal sealed class MacBackend : IDisposable
                 if(challenge is not {} current||current.Token!=Read("token"))throw new InvalidOperationException("服务器身份确认已失效。");
                 new HostTrustStore(directory).Accept(current.Key);challenge=null;return true;
             case "connect":
-                if(activeMutations>0||session?.HasMounts==true||WorkspaceHostControlEnabled)throw new InvalidOperationException("请先完成任务、停用本机控制，并安全卸载目录，再更换连接。");
+                if(activeMutations>0||session?.HasMounts==true||BlocksWorkspaceSwitch)throw new InvalidOperationException("请先完成任务、停用本机控制，并安全卸载目录，再更换连接。");
                 if(Interlocked.CompareExchange(ref connectionPending,1,0)!=0)throw new InvalidOperationException("正在连接，请稍候。");
                 try
                 {
                     connecting?.Dispose();connecting=CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    session?.Dispose();session=new(directory);session.Log+=line=>Log(step,line);session.DirectoryLog+=line=>Log("folder",line);
+                    if(session != null)
+                    {
+                        if(session.HasHostControl)throw new InvalidOperationException("请先通过「切换服务器」保留原有控制通道。");
+                        session.Dispose();
+                        session=null;
+                    }
                     var host = Read("host");
                     var username = Read("username");
                     int sshPort = args.TryGetProperty("port", out var port) ? port.GetInt32() : 22;
-                    var settings = args.TryGetProperty("savedProfile", out var savedProfile) && savedProfile.ValueKind == JsonValueKind.True
+                    bool useSaved = args.TryGetProperty("savedProfile", out var savedProfile) && savedProfile.ValueKind == JsonValueKind.True;
+                    var settings = useSaved
                         ? LocalSecrets.Login.Find(host, username, sshPort)
                         : new ConnectionSettings(host, username, Read("password"), sshPort);
-                    var server=await session.ConnectAsync(settings,_=>false,connecting.Token);challenge=null;
+                    var pooled = await backgroundSessions.TakeAsync(settings, useSaved, connecting.Token);
+                    var currentSession = session = pooled ?? new SshSession(directory);
+                    if (pooled == null)
+                    {
+                        currentSession.Log += line =>
+                        {
+                            if (!ReferenceEquals(session, currentSession)) return;
+                            Log(step,line);
+                        };
+                        currentSession.DirectoryLog+=line=>{if(ReferenceEquals(session,currentSession))Log("folder",line);};
+                    }
+                    var server = pooled?.Server ?? await currentSession.ConnectAsync(settings,_=>false,connecting.Token);
+                    challenge=null;
                     var warnings=new List<string>();
                     if (!LocalSecrets.IsUnlocked)
                         warnings.Add("本机钥匙串尚未授权，无法保存本次登录信息。");
@@ -507,7 +556,7 @@ internal sealed class MacBackend : IDisposable
                         }
                     }
                     bool keyConfigured=File.Exists(Path.Combine(directory,"desktop-key.state"));
-                    if(keyConfigured&&hostControl?.CanResume(settings)==true)
+                    if(keyConfigured&&hostControl?.Enabled!=true&&hostControl?.CanResume(settings)==true)
                     {
                         using var hostRestore=CancellationTokenSource.CreateLinkedTokenSource(connecting.Token);
                         hostRestore.CancelAfter(TimeSpan.FromSeconds(40));
@@ -519,7 +568,7 @@ internal sealed class MacBackend : IDisposable
                         {warnings.Add("本机远程控制恢复超时，可在设置中重试。");}
                     }
                     connecting.Token.ThrowIfCancellationRequested();
-                    return new{ready=true,server,gatewayWarnings=warnings};
+                    return new{ready=true,server,gatewayWarnings=warnings,reused=pooled!=null};
                 }
                 catch(HostTrustRequiredException error){challenge=(Guid.NewGuid().ToString("N"),error.Key);return new{requiresTrust=true,token=challenge.Value.Token,key=error.Key};}
                 catch(Exception error){
@@ -577,6 +626,8 @@ internal sealed class MacBackend : IDisposable
             case "cloud.install":step="cloud";return await RequireSession().RequestAsync<ServerInfo>("cloud",null,ct);
             case "cloud.login":
                 return await RequireSession().ReadCloudCliLoginAsync(ct);
+            case "codexLogin.status" or "codexLogin.start" or "codexLogin.wait" or "codexLogin.cancel":
+                return await RequireSession().CodexLoginAsync(op,Read("attempt"),ct);
             case "cloud.open":
                 var cloudSession=RequireSession();
                 if(cloudSession.Server?.CloudReady!=true)throw new InvalidOperationException("请先安装 CloudCLI。");
@@ -606,6 +657,10 @@ internal sealed class MacBackend : IDisposable
             default:throw new InvalidOperationException("不支持的客户端操作："+op);
         }
     }
+    private bool HostControlOnOtherServer => WorkspaceHostControlEnabled &&
+        (session == null || hostControl?.IsEnabledFor(session) != true);
+    private bool BlocksWorkspaceSwitch => WorkspaceHostControlEnabled && !HostControlOnOtherServer &&
+        keyAccess?.ReusesHostControl != true;
     private bool WorkspaceHostControlEnabled => hostControl?.WorkspaceEnabled == true;
     private SshSession RequireGatewaySession(bool fromApiAccess = false) => connectionPending == 0 && session?.Server != null
         ? session : throw new InvalidOperationException(fromApiAccess ? DesktopKeyAccess.ManagementLoginRequired : "请先连接服务器。");
@@ -628,6 +683,6 @@ internal sealed class MacBackend : IDisposable
     {
         keyAccess?.Dispose();
         if(keyDeviceTunnel!=null)keyDeviceTunnel.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        lifetime.Cancel();hostControl?.Dispose();session?.Dispose();services.Dispose();lifetime.Dispose();
+        lifetime.Cancel();hostControl?.Dispose();session?.Dispose();backgroundSessions.Dispose();services.Dispose();lifetime.Dispose();
     }
 }

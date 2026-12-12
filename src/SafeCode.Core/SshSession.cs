@@ -2,6 +2,7 @@ using Renci.SshNet;
 using Renci.SshNet.Common;
 using Renci.SshNet.Messages.Transport;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
@@ -175,7 +176,8 @@ public sealed partial class SshSession : IDisposable
 
     private static async Task UploadManagementModulesAsync(SftpClient sftp, string directory, CancellationToken ct)
     {
-        foreach (var name in new[] { "agent.py", "network.py", "socks_egress.py", "site_deploy.py", "mirror_tls.py" })
+        foreach (var name in new[] { "agent.py", "network.py", "socks_egress.py", "site_deploy.py", "mirror_tls.py",
+                                     "gateway_web.py", "browser-bridge.js", "codex_login.py" })
         {
             using var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("SafeCode.Core.Remote." + name)
                 ?? throw new FileNotFoundException("缺少 Ubuntu 部署模块。", name);
@@ -186,6 +188,14 @@ public sealed partial class SshSession : IDisposable
         using var usage = Assembly.GetExecutingAssembly().GetManifestResourceStream("SafeCode.Core.PublicApi.claude_usage.py")!;
         await sftp.UploadFileAsync(usage, directory + "/claude_usage.py", ct);
         sftp.ChangePermissions(directory + "/claude_usage.py", 600);
+        using var manifest = Assembly.GetExecutingAssembly().GetManifestResourceStream("SafeCode.Core.Remote.cloudcli-lock.json")
+            ?? throw new FileNotFoundException("缺少 CloudCLI 安装清单。");
+        using var compressed = new MemoryStream();
+        using (var gzip = new GZipStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+            await manifest.CopyToAsync(gzip, ct);
+        compressed.Position = 0;
+        await sftp.UploadFileAsync(compressed, directory + "/cloudcli-lock.json.gz", ct);
+        sftp.ChangePermissions(directory + "/cloudcli-lock.json.gz", 600);
     }
 
     public Task<SocksEgressProbe> ProbeSocksEgressAsync(string proxyUrl, CancellationToken ct = default) =>
@@ -274,14 +284,24 @@ public sealed partial class SshSession : IDisposable
         await operations.WaitAsync(ct);
         Log?.Invoke("正在建立服务器任务通道…");
         bool useCommandInput = operation == "safe_code_api";
-        string requestPath = useCommandInput ? "--gateway-stdin" : remoteDirectory + "/request-" + Guid.NewGuid().ToString("N") + ".json";
+        // These read-only queries run whenever a workspace becomes visible.
+        // Use a channel on the authenticated client instead of a new SFTP login.
+        string? query = (operation, options) switch
+        {
+            ("inspect", null) => "--inspect",
+            ("codex_login_status", null) => "--codex-login-status",
+            _ => null
+        };
+        bool uploadRequest = query == null && !useCommandInput;
+        string requestPath = query ?? (useCommandInput ? "--gateway-stdin"
+            : remoteDirectory + "/request-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
             if (client?.IsConnected != true) throw new InvalidOperationException("SSH 连接已断开，请重新连接。");
             var payload = useCommandInput
                 ? JsonSerializer.SerializeToUtf8Bytes(options, JsonDefaults.Options)
                 : JsonSerializer.SerializeToUtf8Bytes(new { op = operation, options, background = IsLongOperation(operation) }, JsonDefaults.Options);
-            if (!useCommandInput)
+            if (uploadRequest)
             {
                 using var sftp = MakeSftp();
                 if (operation == "safe_code_api_repair") sftp.OperationTimeout = TimeSpan.FromSeconds(12);
@@ -343,10 +363,10 @@ public sealed partial class SshSession : IDisposable
         finally
         {
             operations.Release();
-            if(!useCommandInput && !ct.IsCancellationRequested)_=Task.Run(()=>{try{using var sftp=MakeSftp();sftp.ConnectionInfo.Timeout=TimeSpan.FromSeconds(3);sftp.OperationTimeout=TimeSpan.FromSeconds(2);sftp.Connect();sftp.DeleteFile(requestPath);}catch{}});
+            if(uploadRequest && !ct.IsCancellationRequested)_=Task.Run(()=>{try{using var sftp=MakeSftp();sftp.ConnectionInfo.Timeout=TimeSpan.FromSeconds(3);sftp.OperationTimeout=TimeSpan.FromSeconds(2);sftp.Connect();sftp.DeleteFile(requestPath);}catch{}});
         }
     }
-    private static bool IsLongOperation(string operation)=>operation is "account" or "localization" or "desktop" or "chrome" or "input" or "input_remove" or "claude" or "ssh" or "cloud" or "mount_install" or "safe_code_api_repair";
+    private static bool IsLongOperation(string operation)=>operation is "account" or "localization" or "desktop" or "chrome" or "input" or "input_remove" or "claude" or "codex" or "ssh" or "cloud" or "mount_install" or "safe_code_api_repair";
 
     // Callers hold operations so a mount recovery cannot replace this connection concurrently.
     private async Task RestoreManagementConnectionAsync(CancellationToken ct)
@@ -529,6 +549,7 @@ public sealed partial class SshSession : IDisposable
     public static string Quote(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
     public void Dispose()
     {
+        CloseCodexLogin();
         CloseCloudCliForward();
         lock (desktopForwardGate)
         {

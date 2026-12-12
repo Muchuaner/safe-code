@@ -60,7 +60,7 @@ function bindClaudeUsageRefresh(container, lookup, accept) {
       if (value?.state !== 'available') {
         button.title = userErrorText(value?.reason, 'Claude Code 未返回最新额度，请稍后重试');
       } else {
-        button.title = '查询 Claude 用量';
+        button.title = button.getAttribute('aria-label') || '查询 Claude 用量';
       }
     } catch (error) {
       button.title = userErrorText(error);

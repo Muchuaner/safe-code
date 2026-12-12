@@ -1,7 +1,10 @@
-"""Standard Claude API prices, checked 2026-11-19.
+"""Standard API prices. Claude checked 2026-11-19, OpenAI checked 2026-12-12.
 https://platform.claude.com/docs/en/about-claude/pricing
 
-Rates are integer nanodollars per token, in input/output/cache-read/5m-write order.
+https://developers.openai.com/api/docs/pricing?latest-pricing-expanded=true
+
+Integer nanodollars per token in input/output/cache-read/cache-write order.
+Input excludes both cache buckets. Default writes are 5m for Claude and 30m for GPT.
 """
 import re
 
@@ -28,7 +31,38 @@ for version in ('5', '5-1', '5-2'):
     RATES[f'mythos-{version}'] = RATES[f'fable-{version}']
 
 
-def estimate(model, tokens, *, one_hour_writes=0, historical=False):
+# Exact slugs only. Reasoning effort (including Ultra) is not an API speed tier.
+GPT_RATES = {
+    'gpt-6.3-astra': (8000, 40000, 400, 10000),
+    'gpt-6.2-astra': (8000, 40000, 400, 10000),
+    'gpt-6.2-sol': (2000, 10000, 100, 2500),
+    'gpt-6.1-terra': (1000, 5000, 50, 1250),
+    'gpt-6.1-sol': (2000, 10000, 100, 2500),
+    'gpt-6-astra': (10000, 50000, 1000, 12500),
+    'gpt-6-sol': (2000, 10000, 200, 2500),
+    'gpt-6-luna': (100, 500, 10, 125),
+    'gpt-5.6-sol': (5000, 30000, 500, 6250),
+    'gpt-5.6-terra': (2000, 12000, 200, 2500),
+    'gpt-5.6-luna': (200, 1200, 20, 250),
+    # No separate write price on GPT-5.5. New input is priced at the input rate.
+    'gpt-5.5': (5000, 30000, 500, 5000),
+}
+
+
+def estimate(model, tokens, *, one_hour_writes=0, twelve_hour_writes=0, historical=False):
+    gpt = GPT_RATES.get(model.removeprefix('safecode-codex-'))
+    if gpt:
+        # The threshold applies to one model call, never to historical sums.
+        input_rate, output_rate, read_rate, write_rate = gpt
+        if not historical and tokens[0] + tokens[2] + tokens[3] > 272_000:
+            input_rate *= 2
+            read_rate *= 2
+            write_rate *= 2
+            output_rate = output_rate * 3 // 2
+        # Twelve-hour writes cost twice the default 30-minute rate.
+        extended = min(tokens[3], twelve_hour_writes) if write_rate != input_rate else 0
+        return (tokens[0]*input_rate + tokens[1]*output_rate +
+                tokens[2]*read_rate + (tokens[3]+extended)*write_rate), 0
     name = re.sub(r'-\d{8}$', '', model.removeprefix('claude-').removesuffix('[1m]'))
     rates = RATES.get(name) if model.startswith('claude-') else None
     if rates is None:
@@ -42,4 +76,4 @@ def usage_price(model, usage):
     cache = usage.get('cache_creation') or {}
     hour = usage.get('one_hour_cache_writes', cache.get('ephemeral_1h_input_tokens', 0))
     return estimate(model, [max(0, usage.get(k, 0)) for k in TOKEN_FIELDS],
-                    one_hour_writes=max(0, hour))
+                    one_hour_writes=max(0, hour), twelve_hour_writes=max(0, usage.get('twelve_hour_cache_writes', 0)))

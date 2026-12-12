@@ -79,6 +79,26 @@ class GatewayReauthorization(unittest.TestCase):
         authorization = next(kw for args,kw in self.received if '--prepare-public-gateway' in args)
         self.assertEqual(json.loads(authorization['stdin']), {**self.request['cloudcli'], 'port':3001, 'allowRegister':False})
 
+    def test_upgrade_uses_managed_cloudcli_before_updating_api_and_skips_for_authorization_only(self):
+        def populate(_, folder):
+            for name in ('configure_cloudcli.py', 'desktop_gateway.py', 'host_control_mcp.py'):
+                (folder/name).write_text('# preflight')
+            (folder/'server.py').write_text('GATEWAY_REVISION = 116\n')
+        self.bundle.side_effect = populate
+        self.upgrade.return_value = {**self.status, 'gatewayRevision':116}
+        with (patch.object(agent, 'gateway_cloudcli_update') as promotion,
+              patch.object(agent, 'install_cloud_usage_plugin'), patch.object(agent, 'migrate_default_cloudcli_memory_limit')):
+            promotion.return_value.__enter__.return_value = True
+            agent.install_safe_code_api(self.entry, ['fixture-admin'], self.request, ['fixture-python'])
+            promotion.assert_not_called()
+            request = {**self.request, 'authorizeExisting':False}
+            promoted = agent.install_safe_code_api(self.entry, ['fixture-admin'], request, ['fixture-python'])
+            self.assertEqual(promoted['gatewayRevision'],116)
+            promotion.assert_called_once()
+            self.assertEqual(promotion.call_args.args[2], ['fixture-admin'])
+            self.assertTrue(self.upgrade.call_args.kwargs['defer_recovery'])
+            promotion.return_value.__exit__.assert_called_once()
+
     def test_explicit_program_upgrade_preserves_the_downgrade_guard(self):
         with self.assertRaisesRegex(ValueError, 'VPS 网关版本高于所选安装包'):
             agent.install_safe_code_api(self.entry, ['fixture-admin'],

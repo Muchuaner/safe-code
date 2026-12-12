@@ -25,6 +25,7 @@ window.chrome={webview:{postMessage(m){
   if(m.op==='safeCodeApi.publicStatus')result=gateway;
   if(m.op==='safeCodeApi.install'){
     if(window.githubOffline&&!m.args.useBundled)result={requiresBundledConfirmation:true,bundledGatewayRevision:91};
+    else if(gateway.installed&&gateway.gatewayRevision<23)result=gateway={...gateway,gatewayComponentsOutdated:false,gatewayRevision:gateway.bundledGatewayRevision};
     else if(!m.args.cloudcli)result={cloudcliKeyRequired:true};
     else if(m.args.cloudcli.login?.password==='wrong-fixture-password')error='CloudCLI 网页登录未通过，请检查用户名和密码后重试。';
     else result=gateway={...gateway,installed:true,backend:'cloudcli',cloudcliConfigured:true,gatewayRevision:59};
@@ -35,7 +36,8 @@ window.chrome={webview:{postMessage(m){
     if(m.args.cleanup){
       cloudReady=false;
       result=gateway={installed:false,enabled:false,cloudcliConfigured:false,cloudcliUninstalled:true};
-    }else result={...gateway,cloudcliKeyRequired:true};
+    }else if(m.args.updateManagedCloudCLI)result=gateway={...gateway,gatewayComponentsOutdated:false,gatewayRevision:gateway.bundledGatewayRevision};
+    else result={...gateway,cloudcliKeyRequired:true};
   }
   queueMicrotask(()=>window.safeCodeNativeResponse({id:m.id,result,error}));
 }}};
@@ -123,6 +125,27 @@ with sync_playwright() as playwright:
         page.locator('#app-message-confirm').click()
         assert page.evaluate("calls.filter(m=>m.op==='safeCodeApi.deployWebsite').length")==1
 
+        for revision, operation in ((118, 'safeCodeApi.repair'), (117, 'safeCodeApi.repair'), (22, 'safeCodeApi.install')):
+            page.locator('#claude-desktop-close').click()
+            page.evaluate('rev => { gateway.gatewayRevision=rev; gateway.gatewayComponentsOutdated=rev===118; gateway.bundledGatewayRevision=118; }', revision)
+            page.locator('#claude-desktop-manage').click()
+            update = page.locator('#safe-code-api-update')
+            expect(update).to_be_visible()
+            expect(page.locator('#safe-code-api-progress')).to_contain_text('同步已部署的管理网页')
+            update.click()
+            expect(update).to_be_hidden()
+            assert page.evaluate('gateway.gatewayRevision') == 118
+            last = page.evaluate("calls.filter(m=>['safeCodeApi.install','safeCodeApi.repair'].includes(m.op)).at(-1)")
+            assert last['op'] == operation
+            if revision >= 117:
+                assert last['args']['updateManagedCloudCLI'] and not last['args']['reinstallCloudCLI']
+            else:
+                assert 'authorizeExisting' not in last['args']
+
+        page.locator('#claude-desktop-close').click()
+        page.evaluate('gateway.gatewayRevision=119; gateway.gatewayComponentsOutdated=true')
+        page.locator('#claude-desktop-manage').click()
+        expect(page.locator('#safe-code-api-update')).to_be_hidden()
         repair = page.locator('#safe-code-api-repair')
         repair.click()
         expect(page.locator('#gateway-repair-cloudcli')).to_be_enabled()

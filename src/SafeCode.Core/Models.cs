@@ -50,6 +50,7 @@ public static class DeploymentCatalog
         new("chrome", "安装 Chrome", "使用 Google 官方软件源安装浏览器。"),
         new("input", "安装中文输入法", "安装拼音输入法与中文字体。"),
         new("claude", "安装 Claude Code", "安装官方原生程序、Git 和 tmux。"),
+        new("codex", "安装 Codex CLI", "可选。安装后在维护模式的服务器服务中登录。"),
         new("ssh", "配置 SSH 安全通道", "配置工作用户密钥与持久终端会话。")
     ];
     public static readonly LocaleSettings[] Locales = [

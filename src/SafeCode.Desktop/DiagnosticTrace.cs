@@ -58,7 +58,7 @@ internal sealed record DiagnosticReport(string Operation,string Outcome,string E
     [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string,object>? Gateway=null);
 internal sealed class DiagnosticTrace(string operation,int generation,bool background=false)
 {
-    private static readonly string[] DeploymentOperations=["account","localization","desktop","chrome","input","claude","ssh","cloud","mount_install"];
+    private static readonly string[] DeploymentOperations=["account","localization","desktop","chrome","input","claude","codex","ssh","cloud","mount_install"];
     internal static readonly string[] Operations=[
         ..DeploymentOperations,"mount_apply","connection","ip_policy","directory_list",
         "account_customization","locale_customization","deployment_settings","desktop_launch","desktop_display",

@@ -21,7 +21,6 @@
         <span id="gateway-version">网关版本 —</span>
       </div>
       <div class="gateway-target">
-        <select id="gateway-selector" aria-label="选择网关"><option value="local">本机网关</option></select>
         <button type="button" class="mg-gear" aria-label="多网关管理" aria-haspopup="dialog">多网关</button>
       </div>
       <div class="gateway-primary-actions">
@@ -50,7 +49,7 @@
       <div><span>启用密钥</span><strong id="metric-keys">—</strong><small id="metric-keys-detail">全部密钥</small></div>
       <div><span id="metric-requests-label">累计请求</span><strong id="metric-requests">—</strong><small id="metric-requests-detail">等待读取</small></div>
       <div><span id="metric-tokens-label">累计 Token</span><strong id="metric-tokens">—</strong><small id="metric-tokens-detail">输入、输出及缓存</small></div>
-      <div><span>累计估算费用</span><strong id="metric-cost">—</strong><small id="metric-cost-detail">按 Claude API 官方标准价</small></div>
+      <div><span>累计估算费用</span><strong id="metric-cost">—</strong><small id="metric-cost-detail">按各模型 API 官方标准价</small></div>
       <div><span>执行中 / 排队</span><strong id="metric-queue">—</strong><small id="metric-queue-detail">等待读取</small></div>
     </div>
 
@@ -276,6 +275,7 @@
           <div id="desktop-policy" hidden>
             <label class="option-card"><input id="developer-mode" type="checkbox"><span>开发者模式（自用建议打开）<small>用此 Key 打开桌面 Code 时，同步 CloudCLI 网页历史。</small></span></label>
             <label id="raw-messages-field" class="option-card" hidden><input id="raw-messages" type="checkbox"><span>跳过网关附加提示词（不建议打开）<small>省略网关附加的工作环境与设备说明。</small></span></label>
+            <label id="codex-access-field" class="option-card" hidden><input id="codex-access" type="checkbox"><span>允许此 Key 使用本机 Codex<small>此旧版网关仅支持一把自用 Key。请先在本机 CloudCLI 登录 Codex。</small></span></label>
           </div>
           <p id="desktop-policy-hint" class="form-note" hidden></p>
           <details id="project-settings" hidden>

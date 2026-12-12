@@ -12,6 +12,52 @@ static FieldInfo Field(string name)=>typeof(SshSession).GetField(name,BindingFla
 static void Check(bool condition,string message){if(!condition)throw new Exception(message);}
 using var session=new SshSession(directory){MountGuardInterval=TimeSpan.FromHours(1)};
 var settings=new ConnectionSettings("127.0.0.1","root","fixture-old",port);
+var second=settings with {Port=value.GetProperty("second").GetInt32()};
+using(var pool=new WorkspaceSessions())
+{
+    using var firstLogin=new SshSession(directory);
+    using var secondLogin=new SshSession(directory);
+    await firstLogin.ConnectAsync(settings,_=>true);
+    pool.Park(firstLogin);
+    await secondLogin.ConnectAsync(second,_=>true);
+    Check(firstLogin.IsConnected && secondLogin.IsConnected,"first login lost");
+    await Task.Delay(400); // finish disposable SFTP cleanup from initial egress checks
+    string before=await secondLogin.ExecuteTextAsync("fixture.auth");
+    var elapsed=System.Diagnostics.Stopwatch.StartNew();
+    for(int visit=0;visit<3;visit++)
+    {
+        pool.Park(secondLogin);
+        Check(await pool.TakeAsync(settings with {Username="other"},true,default)==null,"wrong user");
+        Check(ReferenceEquals(await pool.TakeAsync(settings,true,default),firstLogin),"lost first session");
+        var server=await firstLogin.RequestAsync<ServerInfo>("inspect");
+        Check(await firstLogin.RequestAsync<string>("codex_login_status")=="signedOut","wrong login status");
+        Check(server.Hostname=="fixture-"+settings.Port,"wrong server");
+        pool.Park(firstLogin);
+        Check(ReferenceEquals(await pool.TakeAsync(second,true,default),secondLogin),"lost second session");
+    }
+    elapsed.Stop();
+    Check(before==await secondLogin.ExecuteTextAsync("fixture.auth"),"switched using a fresh authentication");
+    Console.WriteLine($"SSH_POOL_SIX_SWITCHES_ZERO_REAUTH elapsed_ms={elapsed.ElapsedMilliseconds}");
+    var origin=await pool.FindIssuerAsync(secondLogin,new string('b',64),default);
+    Check(ReferenceEquals(firstLogin,origin),"management followed the wrong workspace");
+    await origin.RequireIssuedGatewayKeyAsync(new("https://issuer.example.test",new string('b',64),new string('A',43)),default);
+    Check(ReferenceEquals(secondLogin,await pool.FindIssuerAsync(secondLogin,new string('c',64),default)),"wrong foreground issuer");
+    try{await pool.FindIssuerAsync(secondLogin,new string('d',64),default);throw new Exception("unknown issuer accepted");}
+    catch(InvalidOperationException){}
+    Console.WriteLine("SSH_POOL_PINNED_BACKGROUND_ISSUER_CHECKED");
+    var pins=new HostTrustStore(directory);
+    pins.Accept(pins.Describe(settings.Host,settings.Port,"replaced"));
+    Check(await pool.TakeAsync(settings,true,default)==null&&!firstLogin.IsConnected,"stale pin reused");
+    pool.Park(secondLogin);
+    File.Delete(Path.Combine((string)Field("remoteDirectory").GetValue(secondLogin)!,"agent.py"));
+    Check(await pool.TakeAsync(second,true,default)==null&&!secondLogin.IsConnected,"expired remote directory reused");
+    using var reconnected=new SshSession(directory);
+    await reconnected.ConnectAsync(second,_=>false);
+    pool.Park(reconnected);
+    pool.Dispose();
+    Check(!reconnected.IsConnected,"background connection survived exit");
+    Console.WriteLine("SSH_POOL_EXPIRED_DIRECTORY_RECONNECTED_CLEAN_EXIT");
+}
 var client=new SshClient(settings.Host,settings.Port,settings.Username,settings.Password);await client.ConnectAsync(default);
 Field("client").SetValue(session,client);Field("connection").SetValue(session,settings);Field("trustedKey").SetValue(session,key);Field("remoteDirectory").SetValue(session,directory);
 typeof(SshSession).GetProperty("Fingerprint")!.SetValue(session,"fixture-fingerprint");

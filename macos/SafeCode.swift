@@ -106,6 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var gatewayWindow: NSWindow?
     private var gatewayPanel: GatewayPanel?
     private var gatewayContext: String?
+    private var gatewayFromKey = false
     private var gatewayMutationPending = false
     private var gatewayOpening = false
     private struct DialogSpec {
@@ -222,7 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         case "connecting": size = NSSize(width: 535, height: 66); minimum = size
         case "failed": size = NSSize(width: 535, height: 128); minimum = size
         case "identity": size = NSSize(width: 520, height: 350); minimum = size
-        case "api": size = NSSize(width: 720, height: 560); minimum = NSSize(width: 660, height: 495)
+        case "api": size = NSSize(width: 720, height: 740); minimum = NSSize(width: 660, height: 495)
         default:
             size = wide ? NSSize(width: 900, height: 700) : NSSize(width: 360, height: 536)
             minimum = wide ? NSSize(width: 820, height: 680) : size
@@ -504,7 +505,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         case "window.maximize":window.zoom(nil);answer(id,true)
         case "window.close":answer(id,true);window.performClose(nil)
         case "window.quit":answer(id,true);quit()
-        case "copy":NSPasteboard.general.clearContents();NSPasteboard.general.setString(args["text"] as? String ?? "",forType:.string);answer(id,true)
+        case "copy":
+            NSPasteboard.general.clearContents()
+            answer(id,NSPasteboard.general.setString(args["text"] as? String ?? "",forType:.string))
         case "pickFolder":let picker=NSOpenPanel();picker.title="选择要挂载到 VPS 的本机目录";picker.canChooseFiles=false;picker.canChooseDirectories=true;picker.allowsMultipleSelection=false;picker.beginSheetModal(for:dialogHost){[weak self] result in self?.answer(id,result == .OK ? picker.url?.path ?? "":NSNull())}
         case "services.open":openServices();answer(id,true)
         case "window.gateway.open":openGateway(id,fromApiAccess:args["fromApiAccess"] as? Bool == true)
@@ -596,9 +599,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
     private func installedClaudeDesktop() -> URL? {
         let bundleID="com.anthropic.claudefordesktop"
-        let candidates=[NSWorkspace.shared.urlForApplication(withBundleIdentifier:bundleID),
-                        URL(fileURLWithPath:"/Applications/Claude.app"),
-                        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Claude.app")]
+        // Ignore launch copies registered by earlier development builds.
+        let registered=NSWorkspace.shared.urlForApplication(withBundleIdentifier:bundleID)
+        let candidates=[URL(fileURLWithPath:"/Applications/Claude.app"),
+                        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Claude.app"),
+                        registered?.pathComponents.contains("ClaudeMenu") == true ? nil : registered]
         return candidates.compactMap({$0}).first(where:{Bundle(url:$0)?.bundleIdentifier==bundleID})
     }
 
@@ -715,6 +720,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     }
     private func openGateway(_ id:String,fromApiAccess:Bool) {
+        if gatewayWindow != nil && gatewayFromKey != fromApiAccess {
+            answer(id,error:"请先关闭已打开的网关管理窗口，再从当前入口打开。");return
+        }
         if !fromApiAccess,let panel=gatewayWindow {panel.makeKeyAndOrderFront(nil);answer(id,true);return}
         guard !gatewayOpening else{answer(id,error:"网关管理正在打开，请稍候。");return}
         if smokeOutput != nil {
@@ -723,12 +731,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             answer(id,true);return
         }
         gatewayOpening=true
-        request("safeCodeApi.context",["fromApiAccess":fromApiAccess],deadline:(33,"打开网关管理超时。")){[weak self] result in
+        request("safeCodeApi.context",["fromApiAccess":fromApiAccess,"previous":gatewayContext ?? ""],deadline:(33,"打开网关管理超时。")){[weak self] result in
             guard let self=self else{return}
             self.gatewayOpening=false
             switch result {
             case .success(let value):
                 guard let context=value as? String else{self.answer(id,error:"无法绑定当前 SSH 会话。");return}
+                self.gatewayFromKey=fromApiAccess
                 if let panel=self.gatewayWindow {
                     self.gatewayContext=context
                     panel.makeKeyAndOrderFront(nil)
@@ -836,16 +845,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
         if let target = args["switchTarget"] as? String, let view = gatewayWeb, smokeOutput != nil {
             let script = """
-            document.querySelector('dialog.mg-dialog[open]')?.close();
-            const selector = document.querySelector('#gateway-selector');
+            if (!document.querySelector('dialog.mg-dialog[open]')) document.querySelector('.mg-gear').click();
+            const selector = [...document.querySelectorAll('.mg-list input')].find(item => item.value === target);
+            if (!selector || selector.disabled) throw new Error('请检查目标网关是否已授权。');
             const initial = performance.timeOrigin;
             const start = performance.now();
-            selector.value = target;
-            selector.dispatchEvent(new Event('change'));
+            selector.click();
             while (performance.now() - start < 8000) {
               await new Promise(resolve => setTimeout(resolve, 25));
               if (document.querySelector('#key-rows tr')?.textContent.includes(expected)) {
-                return {sameDocument: performance.timeOrigin === initial, selected: selector.value, milliseconds: Math.round(performance.now()-start)};
+                return {sameDocument: performance.timeOrigin === initial, selected: document.querySelector('.mg-list input:checked')?.value, milliseconds: Math.round(performance.now()-start)};
               }
             }
             throw new Error('网关切换后未收到所选目标的数据。');
@@ -1040,7 +1049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){[weak self] in self?.runSmoke()}
     }
     private func saveSmokeScreenshot(_ name: String, replyID: String) {
-        let views=["notice","login","api-language","connecting","server-switch","deployment","maintenance","homepage","desktop-access","gateway","gateway-analysis","gateway-requests","gateway-binding","gateway-child","status","status-key"]
+        let views=["notice","login","api-language","api-usage","connecting","server-switch","deployment","maintenance","homepage","desktop-access","gateway","gateway-analysis","gateway-requests","gateway-binding","gateway-child","status","status-key"]
         guard let output=smokeOutput, views.contains(name) ||
             (name.hasPrefix("dialog-") && name.count <= 48 && name.utf8.allSatisfy { $0 == 45 || (97...122).contains($0) }) else {
             answer(replyID,error:"Invalid smoke screenshot name");return
@@ -1132,13 +1141,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         },id||'main window');
         // Exercise the installed main WebView with deterministic balance responses in the isolated smoke session.
         const send=chrome.webview.postMessage, byId=id=>document.getElementById(id);
+        const fits=(width,height)=>Math.abs(innerWidth-Math.min(width,screenContentWidth))<=1
+          && Math.abs(innerHeight-Math.min(height,screenContentHeight))<=1;
         let sampleInput=10, hiddenAt=null;
         chrome.webview.postMessage=message=>{
           let result;
           if(message.op==='desktopKey.status')result={running:true,configured:true,gatewayConnected:true};
           else if(message.op==='desktopKey.dashboardBalance'){
-            const row={model:'example',input:sampleInput,output:0,cacheRead:0,cacheWrite:0,costNanos:sampleInput*1000000,unpricedTokens:0};
-            result={snapshotId:'example-view',usedNanos:row.costNanos,remainingNanos:1000000000-row.costNanos,models:hiddenAt===sampleInput?[]:[row]};
+            const rows=Array.from({length:20},(_,i)=>({model:'safecode-codex-gpt-example-'+(i+1),
+              input:i?0:sampleInput,output:0,cacheRead:0,cacheWrite:0,costNanos:i?0:sampleInput*1000000,unpricedTokens:0}));
+            result={snapshotId:'example-view',usedNanos:rows[0].costNanos,remainingNanos:1000000000-rows[0].costNanos,
+                    models:hiddenAt===sampleInput?[]:rows};
           }else if(message.op==='desktopKey.clearUsageRows'&&message.args.snapshotId==='example-view'){
             hiddenAt=sampleInput;result=true;
           }else return send(message);
@@ -1151,6 +1164,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           byId('desktop-key-close').click();await waitPanel('',0);
           byId('desktop-key-login').click();
           await waitFor(()=>!byId('api-usage-clear').disabled,'model list');
+          await waitFor(()=>fits(720,740),'API window size');
+          const list=byId('api-usage-content'),rect=()=>list.getBoundingClientRect();
+          if(innerHeight>=739&&list.querySelector('tbody tr:nth-child(9)').getBoundingClientRect().bottom>rect().bottom)
+            throw Error('Default API window shows too few models');
+          if(capture)await rpc('window.smoke.screenshot',{name:'api-usage'});
+          list.scrollTop=list.scrollHeight;
+          if(list.querySelector('tbody tr:last-child').getBoundingClientRect().bottom>rect().bottom+1 ||
+             document.querySelector('.api-actions').getBoundingClientRect().bottom>innerHeight)
+            throw Error('Last model or API footer clipped');
           const spend=byId('api-spend').textContent, balance=byId('api-balance').textContent;
           byId('api-usage-clear').click();
           await waitFor(()=>byId('api-model-table').hidden && !byId('api-usage-refresh').disabled,'cleared model list');
@@ -1166,7 +1188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           await waitFor(()=>byId('desktop-key-open').hidden,'disconnected key');byId('desktop-key-close').click();await waitPanel('',0);
         }finally{chrome.webview.postMessage=send;}
         showScreen('api');
-        await waitFor(()=>innerWidth===660,'API window width');
+        await waitFor(()=>fits(720,740),'API window size');
         const language=document.querySelector('#api-client-language');
         if(!language.previousElementSibling.matches('[data-open-services]')||!language.getClientRects().length)
           throw Error('Missing language action beside updates');
@@ -1276,7 +1298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           document.querySelector('#host-state').textContent='已连接';
           document.querySelector('#claude-gateway-status').textContent='Claude 已接入';
           document.querySelector('#claude-gateway-status').classList.remove('inactive');
-          await waitFor(()=>innerWidth===820&&innerHeight===660,'workspace window size');
+          await waitFor(()=>fits(900,700),'workspace window size');
           const box=selector=>document.querySelector(selector).getBoundingClientRect();
           const near=(a,b)=>Math.abs(a-b)<=1;
           const sidebar=box('.sidebar'),content=box('.workspace-main'),server=box('.connection-card'),network=box('.network-card');
@@ -1292,7 +1314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           openServerPicker(sample,async()=>[sample,{...sample,host:'192.0.2.43'}],p=>{selected=p});
           await waitPanel('server-switch-dialog',1);
           await rpc('window.smoke.screenshot',{name:'server-switch'});
-          document.querySelector('#server-switch-list button:enabled').click();
+          document.querySelector('#server-switch-list .server-option:enabled').click();
           await waitPanel('',0);
           if(selected?.host!=='192.0.2.43')throw Error('Wrong saved server selected');
           if(getComputedStyle(document.querySelector('.window'),'::after').content!=='none')throw Error('Duplicate macOS border shown');
@@ -1416,7 +1438,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
         return {success:true,nativeBridge:true,readOnlyStartup:true,languageInstallRestore:testLanguage,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,apiGatewayShortcut:true,childGateway:child,parentGateway:parent,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
         """
-        web.callAsyncJavaScript(script,arguments:["capture":captureSmokeScreenshots,"seedLanguage":seedLanguage],in:nil,in:.page){[weak self] result in
+        let available = window.contentRect(forFrameRect:window.screen?.visibleFrame ?? window.frame)
+        web.callAsyncJavaScript(script,arguments:["capture":captureSmokeScreenshots,"seedLanguage":seedLanguage,
+            "screenContentWidth":available.width,"screenContentHeight":available.height],in:nil,in:.page){[weak self] result in
             guard let self=self,let output=self.smokeOutput else{return}
             switch result {
             case .success(let value):

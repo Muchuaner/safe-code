@@ -67,6 +67,26 @@ function mountGatewayDashboard(root, route) {
     return rpc('safeCodeApi.manage', {action, ...options, ...(gatewayTarget && {gateway_target: gatewayTarget})});
   }
   const quotaCard = byId('gateway-claude-limits');
+  const codexQuota = quotaCard.cloneNode(true);
+  codexQuota.id = 'gateway-codex-limits';
+  codexQuota.hidden = true;
+  codexQuota.setAttribute('aria-label', 'Codex 订阅用量');
+  codexQuota.querySelector('.quota-heading').firstChild.textContent = 'Codex 用量';
+  codexQuota.querySelector('.quota-refresh').remove();
+  const planGroup = document.createElement('div');
+  planGroup.className = 'gateway-plans';
+  quotaCard.before(planGroup);
+  planGroup.append(quotaCard, codexQuota);
+  const refreshPlans = quotaCard.querySelector('.quota-refresh');
+  refreshPlans.setAttribute('aria-label', '查询订阅用量');
+  refreshPlans.title = '查询订阅用量';
+  function showPlans(value) {
+    renderClaudeSubscription(quotaCard, value);
+    codexQuota.hidden = !value?.codex;
+    const refreshHost = codexQuota.hidden ? quotaCard : codexQuota;
+    if (refreshPlans.parentElement !== refreshHost) refreshHost.append(refreshPlans);
+    if (!codexQuota.hidden) renderClaudeSubscription(codexQuota, value.codex, true);
+  }
   let subscriptionQueried = false;
   let queriedSubscription;
   const querySubscription = bindClaudeUsageRefresh(quotaCard, () => {
@@ -74,7 +94,7 @@ function mountGatewayDashboard(root, route) {
     return manage('refresh_subscription');
   }, value => {
     queriedSubscription = value;
-    renderClaudeSubscription(quotaCard, value);
+    showPlans(value);
   });
   const fmt = value => value == null ? '—' : number.format(value);
   const unlimitedSlots = item => (item?.concurrency_text ?? String(item?.concurrency)) === '0';
@@ -134,7 +154,7 @@ function mountGatewayDashboard(root, route) {
   }
   function renderOverview() {
     renderGatewayVersion(snapshot);
-    renderClaudeSubscription(quotaCard, queriedSubscription ?? snapshot.subscription);
+    showPlans(queriedSubscription ?? snapshot.subscription);
     const {keys, waiting, stats} = snapshot;
     const current = keys.find(key => key.active);
     const running = activeCount(snapshot);
@@ -543,6 +563,7 @@ function mountGatewayDashboard(root, route) {
       byId('refresh-ticket').disabled = !snapshot.keys.some(key => key.enabled);
       if (details && !subscriptionQueried && !quotaTimer) {
         const fresh = snapshot.subscription?.state === 'available'
+          && snapshot.subscription.codex?.state === 'available'
           && Date.now() - snapshot.subscription.sampled_at * 1000 < 60000;
         if (!fresh) {
           quotaTimer = setTimeout(() => {
@@ -556,7 +577,7 @@ function mountGatewayDashboard(root, route) {
     } catch (error) {
       renderGatewayVersion(null);
       const subscription = queriedSubscription ?? snapshot?.subscription;
-      renderClaudeSubscription(quotaCard, subscription ? {...subscription, state: 'stale'} : undefined);
+      showPlans(subscription ? {...subscription, state: 'stale', codex: subscription.codex && {...subscription.codex, state: 'stale'}} : undefined);
       notice('status', error.message, true);
       return false;
     } finally {
@@ -581,6 +602,7 @@ function mountGatewayDashboard(root, route) {
   const modelOptions = byId('allowed-models');
   const editor = byId('key-editor');
   let editorEpoch = 0;
+  let catalogEpoch = 0;
   let catalogLoaded = false;
   let catalogPending = false;
   let unlistedModelSelections = [];
@@ -607,23 +629,29 @@ function mountGatewayDashboard(root, route) {
   }
   async function loadModelOptions() {
     if (catalogPending) return;
-    const epoch = editorEpoch;
+    const epoch = ++catalogEpoch;
+    const scoped = !desktopPolicy.hidden && snapshot.codex_policy_supported === true &&
+      editingKey?.codex_access === true && developerMode.checked && codexAccess.checked;
     catalogPending = true;
     byId('reload-models').hidden = true;
     notice('model-status', '正在读取 CloudCLI 模型…');
     try {
-      const {models} = await manage('model_catalog');
-      if (!editor.open || epoch !== editorEpoch) return;
+      const {models, codex_notice} = await manage('model_catalog', scoped ? {id: editingKey.id} : {});
+      if (!editor.open || epoch !== catalogEpoch) return;
       showModelOptions(models, selectedModels());
+      modelOptions.scrollTop = 0;
       catalogLoaded = models.length > 0;
-      notice('model-status', catalogLoaded ? '' : 'CloudCLI 当前没有返回可用模型。');
-      byId('reload-models').hidden = catalogLoaded;
+      const gptCount = models.filter(model => model.id.startsWith('safecode-codex-gpt-')).length;
+      const summary = gptCount ? `共 ${models.length} 项，含 ${gptCount} 款 GPT。` +
+        (modelOptions.scrollHeight > modelOptions.clientHeight ? '向下滚动查看更多模型。' : '') : '';
+      notice('model-status', codex_notice || (catalogLoaded ? summary : 'CloudCLI 当前没有返回可用模型。'));
+      byId('reload-models').hidden = catalogLoaded && !codex_notice;
     } catch (error) {
-      if (!editor.open || epoch !== editorEpoch) return;
+      if (!editor.open || epoch !== catalogEpoch) return;
       notice('model-status', '无法读取模型。' + userErrorText(error), true);
       byId('reload-models').hidden = false;
     } finally {
-      if (epoch === editorEpoch) catalogPending = false;
+      if (epoch === catalogEpoch) catalogPending = false;
     }
   }
   function localExpiry(seconds) {
@@ -646,8 +674,21 @@ function mountGatewayDashboard(root, route) {
   const desktopPolicy = byId('desktop-policy');
   const developerMode = byId('developer-mode');
   const rawMessages = byId('raw-messages');
+  const codexAccess = byId('codex-access');
+  codexAccess.onchange = () => {
+    if (!editor.open || !editingKey?.codex_access) return;
+    catalogEpoch++;
+    catalogLoaded = catalogPending = false;
+    showModelOptions([], selectedModels());
+    renderPolicyFields();
+  };
   developerMode.onchange = () => {
     byId('raw-messages-field').hidden = !developerMode.checked;
+    byId('codex-access-field').hidden = desktopPolicy.hidden || !developerMode.checked || snapshot.codex_policy_supported !== true;
+    if (!developerMode.checked && codexAccess.checked) {
+      codexAccess.checked = false;
+      codexAccess.onchange();
+    }
     if (!developerMode.checked) rawMessages.checked = false;
   };
   let projectCatalog = null;
@@ -722,6 +763,7 @@ function mountGatewayDashboard(root, route) {
   function showEditor(key) {
     editingKey = key;
     editorEpoch++;
+    catalogEpoch++;
     projectCatalog = null;
     projectCatalogPending = false;
     projectSettings.open = false;
@@ -736,6 +778,7 @@ function mountGatewayDashboard(root, route) {
         : '当前网关未报告开发者模式支持。请在「网关设置」检查更新和 CloudCLI 网页授权。';
     developerMode.checked = key?.developer_mode === true;
     rawMessages.checked = developerMode.checked && key?.raw_messages === true;
+    codexAccess.checked = developerMode.checked && key?.codex_access === true;
     developerMode.onchange();
     projectBindings.replaceChildren();
     byId('reload-projects').hidden = byId('add-project').hidden = true;
@@ -1027,6 +1070,9 @@ function mountGatewayDashboard(root, route) {
     if (!desktopPolicy.hidden) {
       options.developer_mode = developerMode.checked;
       options.raw_messages = developerMode.checked && rawMessages.checked;
+      if (snapshot.codex_policy_supported === true && codexAccess.checked !== (editingKey?.codex_access === true)) {
+        options.codex_access = developerMode.checked && codexAccess.checked;
+      }
     }
     if (!projectSettings.hidden) {
       const bindings = bindingValues();

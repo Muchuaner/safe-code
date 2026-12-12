@@ -15,7 +15,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-AUTHORITY = 'safecode.tommukan.dpdns.org'
+AUTHORITY = 'safecode.dpdns.org'
 DIRECTORY = {
     'multi.list': ('/v1/list', ()),
     'multi.inspect': ('/v1/pair/inspect', ('code',)),

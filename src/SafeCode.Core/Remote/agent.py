@@ -39,12 +39,21 @@ def deployment_error_text(error):
         return '服务器配置或任务结果无法解析，请提交反馈。'
     return '服务器未完成此操作。请检查当前部署步骤，在「更新与反馈」中提交问题。'
 
-LONG_OPERATIONS={'account','localization','desktop','chrome','input','input_remove','claude','ssh','cloud','mount_install','safe_code_api_repair'}
+LONG_OPERATIONS={'account','localization','desktop','chrome','input','input_remove','claude','codex','ssh','cloud','mount_install','safe_code_api_repair'}
 CLOUD_USAGE_SOURCE='https://github.com/HandyS11/cloudcli-plugin-claude-usage.git'
 CLOUD_USAGE_COMMIT='34629981900442cf706b5f471131d98e14710b7c'
 CLOUD_USAGE_ARCHIVE='https://codeload.github.com/HandyS11/cloudcli-plugin-claude-usage/tar.gz/'+CLOUD_USAGE_COMMIT
 CLOUD_USAGE_ARCHIVE_SHA256='87e3fce0295f5cfba25232f101268f80f7664c6d5bf75cb0853e7d6ed979c1aa'
-CLOUDCLI_ENTRYPOINT=Path('node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js')
+CLOUDCLI_PACKAGE=Path('node_modules/@cloudcli-ai/cloudcli')
+CLOUDCLI_ENTRYPOINT=CLOUDCLI_PACKAGE/'dist-server/server/index.js'
+CLOUDCLI_VERSION='1.37.13'
+CLOUDCLI_LOCK_SHA256='65cf80bbdc0a275aa3e3efa6bf143667c615f57bcaefbd9f78d8b56616e0b3ab'
+CODEX_VERSION='0.177.3'
+# Official @openai/codex platform tarballs. Keep the executable independent of Node on the workspace PATH.
+CODEX_RELEASES={
+    'x86_64': ('x64', 'l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg=='),
+    'aarch64': ('arm64', 'UKpOueFYuSQzb9g004tLHgrGbTTBSQ9NVU5AOLxI+urQkaXayKKrEUj5SJtnmdmm8ADSboSICNIT3EUplwoXPA=='),
+}
 CLOUDCLI_LEGACY_MEMORY_LIMIT='\nMemoryMax=1G\n'
 CLOUDCLI_MEMORY_RELOAD_TIMEOUT=120
 INPUT_PACKAGES=['fcitx5','fcitx5-pinyin','fcitx5-frontend-gtk3','fcitx5-frontend-qt5']
@@ -52,7 +61,7 @@ INPUT_AUTOSTART='.config/autostart/fcitx5.desktop'
 INPUT_DESKTOP='[Desktop Entry]\nType=Application\nName=Fcitx5\nExec=fcitx5 -d\nTerminal=false\n'
 INPUT_ENVIRONMENT='export XMODIFIERS="@im=fcitx"\nexport GTK_IM_MODULE=fcitx\nexport QT_IM_MODULE=fcitx\n'
 INPUT_PROFILE='[Groups/0]\nName=Default\nDefault Layout=us\nDefaultIM=pinyin\n\n[Groups/0/Items/0]\nName=keyboard-us\nLayout=\n\n[Groups/0/Items/1]\nName=pinyin\nLayout=\n\n[GroupOrder]\n0=Default\n'
-TASKS=['account','localization','desktop','chrome','input','claude','ssh']
+TASKS=['account','localization','desktop','chrome','input','claude','codex','ssh']
 def path_within(path, root):
     return path == root or root in path.parents
 
@@ -157,6 +166,29 @@ if operation=='mkdir':
     try:target.mkdir(mode=0o700)
     except FileExistsError:raise ValueError('同名文件或文件夹已存在，请换一个名称。')
     print(json.dumps({'path':str(target),'name':target.name}));sys.exit(0)
+if operation=='cloud_snapshot':
+    import sqlite3
+    from contextlib import closing
+    if target.is_symlink() or not re.fullmatch('[a-f0-9]{32}',request['id']):
+        raise ValueError('CloudCLI 数据库路径无效。')
+    snapshot=target.with_name('.upgrade-'+request['id']+'.db')
+    action=request['action']
+    if action=='save':
+        if not target.is_file():raise ValueError('未找到 CloudCLI 账号数据库。')
+        snapshot.touch(mode=0o600,exist_ok=False)
+        with closing(sqlite3.connect(str(target))) as src,closing(sqlite3.connect(str(snapshot))) as dst:
+            src.backup(dst)
+            if dst.execute('PRAGMA quick_check').fetchone()!=('ok',):
+                raise ValueError('CloudCLI 账号数据库备份校验失败。')
+    elif action=='restore':
+        if snapshot.is_symlink() or not snapshot.is_file():raise ValueError('找不到升级前的账号备份。')
+        for suffix in ('-shm','-wal','-journal'):
+            target.with_name(target.name+suffix).unlink(missing_ok=True)
+        snapshot.replace(target)
+    elif action=='discard':
+        snapshot.unlink(missing_ok=True)
+    else:raise ValueError('未知的数据库备份操作。')
+    sys.exit(0)
 if operation=='cloud_onboarding':
     import sqlite3
     if not target.is_file():raise ValueError('CloudCLI 网页数据库尚未初始化，请稍后重试。')
@@ -427,6 +459,39 @@ if operation=='codex_bridge':
             atomic(auth,previous.rstrip()+'\n'+line+'\n')
         atomic(owner,json.dumps({'body':parts[1],'clientId':client}));atomic(marker,json.dumps({'managedBy':'safe-code','sourceHash':digest}))
         print(json.dumps({'ready':True,'username':request['username'],'connectCommand':command,'warning':None}));sys.exit(0)
+if operation=='install_codex':
+    import shutil,subprocess,tarfile
+    if target.exists() or target.is_symlink():
+        raise ValueError('工作用户已有 Codex 程序或链接，请检查原安装后重试。')
+    target.parent.mkdir(parents=True,exist_ok=True)
+    versions=base/'.local/share/safe-code/codex'
+    if not path_within(versions.resolve(),base):raise ValueError('Codex 安装路径指向主目录之外。')
+    versions.mkdir(parents=True,exist_ok=True)
+    directory=pathlib.Path(tempfile.mkdtemp(prefix=request['release']+'-',dir=versions))
+    try:
+        # Preserve the vendor layout, including CLI sandbox helpers. Never extract links.
+        prefix=request['prefix']
+        binary=directory/'bin/codex'
+        with tarfile.open(request['source'],'r|gz') as archive:
+            for member in archive:
+                if not member.name.startswith(prefix) or member.isdir():continue
+                path=pathlib.Path(member.name[len(prefix):])
+                if not member.isfile() or not path.parts or path.is_absolute() or '..' in path.parts:
+                    raise ValueError('Codex CLI 安装包中的路径无效，请检查版本后重试。')
+                dest=directory/path
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                with archive.extractfile(member) as src,dest.open('xb') as dst:
+                    shutil.copyfileobj(src,dst)
+                dest.chmod(0o755 if member.mode&0o111 else 0o644)
+        probe=subprocess.run(['setpriv','--no-new-privs',str(binary),'--version'],cwd=base,
+                             capture_output=True,text=True,timeout=15)
+        if probe.returncode or probe.stdout.strip()!='codex-cli '+request['release']:
+            raise ValueError('Codex CLI 版本验证失败，请检查服务器架构和系统版本。')
+        target.symlink_to(binary)
+    except BaseException:
+        shutil.rmtree(directory,ignore_errors=True)
+        raise
+    sys.exit(0)
 if operation=='install_claude':
     import shutil
     directory=base/'.local/share/claude/versions'
@@ -444,10 +509,10 @@ if operation=='install_claude':
         finally:link.unlink(missing_ok=True)
     finally:temporary.unlink(missing_ok=True)
     sys.exit(0)
-if operation in ('gateway_origin', 'gateway_key_host_reuse'):
+if operation in ('gateway_origin', 'gateway_key_host_reuse', 'gateway_certificate'):
     import hashlib, hmac, re, ssl
-    key_id = request['keyId']
-    if not isinstance(key_id, str) or not re.fullmatch(r'[a-f0-9]{64}', key_id) or not (target/'keys'/key_id).is_file():
+    key_id = request.get('keyId')
+    if operation != 'gateway_certificate' and (not isinstance(key_id, str) or not re.fullmatch(r'[a-f0-9]{64}', key_id) or not (target/'keys'/key_id).is_file()):
         if operation == 'gateway_key_host_reuse':
             print(json.dumps({'allowed': False}));sys.exit(0)
         raise ValueError('这把 Key 在当前 VPS 上不存在或已撤销。')
@@ -689,6 +754,7 @@ def inspect():
       'chrome':bool(version('/usr/bin/google-chrome-stable')),
       'input':pinyin and (h/INPUT_AUTOSTART).exists(),
       'claude':'Claude Code' in version(h/'.local/bin/claude'),
+      'codex':account_ok and bool(codex_version(h)),
       'ssh':bool('safe-code-' in pub),
     }
     addresses=[]
@@ -1192,6 +1258,63 @@ def setup_claude(options):
     user_files('append_unique','.profile',content='export PATH="$HOME/.local/bin:$PATH"',mode=0o644)
     log(value+'；请由本人完成 Claude 账号授权。')
 
+def codex_version(workspace):
+    cli=workspace/'.local/bin/codex'
+    if not cli.is_file() or not os.access(cli,os.X_OK):return ''
+    # Even on a nonstandard home directory the program must only run as the workspace owner.
+    entry=pwd.getpwnam(account()['username'])
+    if entry.pw_uid==0 or Path(entry.pw_dir)!=workspace:return ''
+    path=str(NODE_ROOT/'bin')+':'+str(cli.parent)+':/usr/local/bin:/usr/bin:/bin'
+    try:
+        probe=run(['runuser','-u',entry.pw_name,'--','env','-i','HOME='+entry.pw_dir,'PATH='+path,
+                   'LANG=C.UTF-8','setpriv','--no-new-privs','timeout','-k','2','8',str(cli),'--version'],
+                  check=False,timeout=12)
+        match=re.fullmatch(r'codex-cli (\d+\.\d+\.\d+(?:[-+][\w.-]+)?)',probe.stdout.strip())
+        return match[1] if not probe.returncode and match else ''
+    except (OSError,UnicodeError,subprocess.TimeoutExpired):
+        return ''
+
+def setup_codex(options):
+    workspace=home()
+    if codex_version(workspace):
+        log('工作用户已有可用的 Codex CLI，已保留原安装和登录状态。')
+        return
+    target=workspace/'.local/bin/codex'
+    if target.exists() or target.is_symlink():
+        raise RuntimeError('无法验证工作用户已有的 Codex CLI，未覆盖。请检查 ~/.local/bin/codex 后重试。')
+    machine=os.uname().machine
+    if machine not in CODEX_RELEASES:
+        raise RuntimeError('当前服务器架构不支持自动安装 Codex CLI，请使用 x64 或 ARM64 服务器。')
+    platform,digest=CODEX_RELEASES[machine]
+    apt(['curl','ca-certificates','git'])
+    secure_root_directory('/opt/safe-code',0o755)
+    with tempfile.TemporaryDirectory(prefix='codex-install-',dir='/opt/safe-code') as directory:
+        archive=Path(directory)/'codex.tgz'
+        url=f'https://registry.npmjs.org/@openai/codex/-/codex-{CODEX_VERSION}-linux-{platform}.tgz'
+        log('正在下载并校验 Codex CLI '+CODEX_VERSION+'…')
+        run(['curl','-q','-fsSL','--proto','=https','--connect-timeout','12','--max-time','600','--retry','1',
+             '-o',str(archive),url],timeout=1220)
+        hasher=hashlib.sha512()
+        with archive.open('rb') as f:
+            for chunk in iter(lambda:f.read(1024*1024),b''):hasher.update(chunk)
+        if hasher.digest()!=base64.b64decode(digest):
+            raise RuntimeError('Codex CLI 安装包校验失败，未执行安装。请检查下载来源后重试。')
+        archive.chmod(0o444);Path(directory).chmod(0o755)
+        try:
+            user_files('install_codex','.local/bin/codex',source=str(archive),release=CODEX_VERSION,
+                       prefix=f'package/vendor/{machine}-unknown-linux-musl/')
+        except (OSError,RuntimeError,subprocess.TimeoutExpired) as error:
+            raise RuntimeError('工作用户安装 Codex CLI 失败，请检查安装目录、磁盘空间和系统版本后重试。') from error
+    if codex_version(workspace)!=CODEX_VERSION:
+        raise RuntimeError('无法验证 Codex CLI 版本，请检查工作用户的执行权限后重试。')
+    user_files('append_unique','.profile',content='export PATH="$HOME/.local/bin:$PATH"',mode=0o644)
+    log('Codex CLI 已就绪，请在「维护模式 → 服务器服务」中登录。')
+
+def codex_login_command():
+    import codex_login
+    entry=pwd.getpwnam(account()['username'])
+    return codex_login.command(entry,NODE_ROOT,API_DIRECTORY.parent/'cloudcli/node_modules/.bin/codex')
+
 def setup_ssh(options):
     account();public=options.get('publicKey','').strip()
     if not re.fullmatch(r'(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+ safe-code-[A-Za-z0-9_-]+',public):raise RuntimeError('客户端 SSH 公钥格式无效。')
@@ -1315,37 +1438,29 @@ def migrate_default_cloudcli_memory_limit(entry):
 def setup_cloud(options):
     ensure_outbound_route()
     secure_root_directory('/mnt/safe-code',0o755)
-    a=account();apt(['curl','xz-utils','ca-certificates','git'])
+    a=account()
+    app=API_DIRECTORY.parent/'cloudcli'
+    if CLOUD_UNIT.is_file():
+        # Reopening an existing installation must not change its public binding or replace a newer package.
+        managed_service(CLOUD_UNIT,home(),a['username'],f'{NODE_ROOT}/bin/node {app/CLOUDCLI_ENTRYPOINT}')
+        run(['systemctl','start',CLOUD_UNIT.name],timeout=30)
+        wait_for_cloudcli_start()
+        setup_cloud_onboarding(options)
+        return
+    if CLOUD_UNIT.is_symlink() or app.is_symlink() or (app.exists() and (not app.is_dir() or any(app.iterdir()))):
+        raise RuntimeError('发现已有的 CloudCLI 程序或服务链接，未覆盖。请检查原安装后重试。')
+    apt(['curl','ca-certificates','git'])
     setup_git_identity()
-    # Node 独立放置，避免覆盖用户已有运行时。
-    node_root=NODE_ROOT
-    if not (node_root/'bin/node').exists():
-        index=json.loads(run(['curl','-fsSL','https://nodejs.org/dist/index.json']).stdout)
-        release=next(x for x in index if x['version'].startswith('v22.') and x.get('lts'))
-        v=release['version'];name='node-'+v+'-linux-x64.tar.xz';url='https://nodejs.org/dist/'+v+'/'
-        sums=run(['curl','-fsSL',url+'SHASUMS256.txt']).stdout
-        expected=next(line.split()[0] for line in sums.splitlines() if line.split()[-1]==name)
-        archive=Path('/opt/safe-code')/name
-        stream(['curl','-fL','--retry','3',url+name,'-o',str(archive)])
-        if hashlib.sha256(archive.read_bytes()).hexdigest()!=expected:raise RuntimeError('Node 下载校验失败。')
-        run(['tar','-xJf',str(archive),'-C','/opt/safe-code']);os.rename('/opt/safe-code/'+name[:-7],node_root)
-    app=API_DIRECTORY.parent/'cloudcli';app.mkdir(exist_ok=True)
-    env={**os.environ,'PATH':str(node_root/'bin')+':'+os.environ['PATH'],'SHARP_IGNORE_GLOBAL_LIBVIPS':'1'}
-    stream([str(node_root/'bin/npm'),'install','--prefix',str(app),'--omit=optional','--no-audit','--no-fund','@cloudcli-ai/cloudcli@1.37.7'],env)
-    # 补全终端搜索所需的平台程序，仍使用官方 npm registry。
-    stream([str(node_root/'bin/npm'),'install','--prefix',str(app),'--no-audit','--no-fund','@vscode/ripgrep-linux-x64'],env)
-    cli=app/CLOUDCLI_ENTRYPOINT
-    if not cli.exists():raise RuntimeError('CloudCLI 缺少服务入口，未创建服务。')
+    gateway_node(dedicated=True)
+    with tempfile.TemporaryDirectory(prefix='.cloudcli-install-',dir=app.parent) as folder:
+        staged=Path(folder)/'new'
+        stage_cloudcli_release(staged)
+        staged.replace(app)
     user_write('.local/state/safe-code-cloud/.keep','')
-    unit=cloudcli_service_definition(a['username'],home())
-    path=CLOUD_UNIT
-    fresh=not path.exists()
-    changed=fresh or path.read_text().replace(CLOUDCLI_LEGACY_MEMORY_LIMIT,'\n',1)!=unit
-    if fresh:
-        install_cloud_usage_plugin(node_root)
-    write(path,unit)
-    run(['systemctl','daemon-reload']);run(['systemctl','enable','--now','safe-code-cloudcli'])
-    if changed:run(['systemctl','restart','safe-code-cloudcli'])
+    write(CLOUD_UNIT,cloudcli_service_definition(a['username'],home()))
+    install_cloud_usage_plugin(NODE_ROOT)
+    run(['systemctl','daemon-reload'])
+    run(['systemctl','enable','--now',CLOUD_UNIT.name])
     wait_for_cloudcli_start()
     setup_cloud_onboarding(options)
     log('CloudCLI 已就绪。首次创建网页账户后可直接进入主界面，Claude 账号授权由本人完成。')
@@ -1490,7 +1605,7 @@ def supports_gateway_node(node):
     return bool(node and run([node, '-p', 'Number(process.versions.node.split(".")[0]) >= 20'],
                              check=False, timeout=5).stdout.strip()=='true')
 
-def gateway_node():
+def gateway_node(*,dedicated=False):
     node=NODE_ROOT/'bin/node'
     if node.is_file():
         if not supports_gateway_node(node):
@@ -1499,7 +1614,7 @@ def gateway_node():
     if NODE_ROOT.exists() or NODE_ROOT.is_symlink():
         raise RuntimeError('Safe Code 的 Node.js 安装不完整，请检查 VPS 上的 Node.js 后重试。')
     system_node=shutil.which('node')
-    if supports_gateway_node(system_node):
+    if not dedicated and supports_gateway_node(system_node):
         return Path(system_node)
     arch={'x86_64':'x64','aarch64':'arm64'}.get(os.uname().machine)
     if not arch:
@@ -1570,6 +1685,8 @@ def codex_bridge(options):
 
 API_DIRECTORY=Path('/opt/safe-code/desktop-api')
 API_UNIT=Path('/etc/systemd/system/safe-code-desktop-api.service')
+WEB_DIRECTORY=Path('/opt/safecode-gateway-web')
+WEB_UNIT=Path('/etc/systemd/system/safecode-gateway-web.service')
 CLOUD_UNIT=Path('/etc/systemd/system/safe-code-cloudcli.service')
 API_FILES={'install.sh','desktop_gateway.py','server.py','management.py','claude_usage.py',
            'pricing.py','realtime_usage.py','gateway_directory.py','configure_cloudcli.py','host_control_mcp.py','device_bridge.py','device_service.py','prompt_review.py','codex_bridge.zip'}
@@ -1580,7 +1697,7 @@ def safe_code_api(options):
     multi = action in ('multi.list', 'multi.inspect', 'multi.create', 'multi.claim', 'multi.remove')
     remote = 'gateway_target' in options
     if action not in ('list','usage','issue','update','unbind','revoke','delete','settings','set_port','set_origin','set_concurrency','public_status','enable_public','refresh_subscription','install',
-                      'ticket_endpoint','key_host_reuse','bind_ssh_device','model_catalog','project_catalog','set_prompt_review','set_key_queue','repair','cleanup','repair_cloudcli_login','cloudcli_login','deploy_website') and not multi:
+                      'ticket_endpoint','key_host_reuse','bind_ssh_device','model_catalog','project_catalog','set_prompt_review','set_key_queue','repair','cleanup','repair_cloudcli_login','cloudcli_login','deploy_website','codex_login_complete','gateway_certificate') and not multi:
         raise RuntimeError('未知 Safe Code API 管理操作。')
     entry=pwd.getpwnam(account()['username'])
     if entry.pw_uid==0:raise RuntimeError('工作账户不能是 root。')
@@ -1606,13 +1723,28 @@ def safe_code_api(options):
         return read_cloudcli_login(work_python, options.get('port') or 0)
     if action=='cloudcli_login':
         return read_cloudcli_login(work_python)
+    if action=='gateway_certificate':
+        # Local SSH only. Compare the public certificate before asking the
+        # issuing gateway to verify a Key. No Key ID is needed for discovery.
+        if not script.is_file() or not (directory/'cert.pem').is_file():
+            return {}
+        return json.loads(user_files('gateway_certificate', API_STATE).stdout)
+    if action=='codex_login_complete':
+        if (installed_gateway_revision(script) or 0)<119:
+            return {'scheduled':False}
+        return safe_code_api_admin(command, {'action':action}, timeout=3)
     if not script.is_file():
         if action=='public_status':
             return {'installed':False,'enabled':False,
                     'cloudcliConfigured':(Path(entry.pw_dir)/'.config/safe-code/cloudcli-gateway.json').is_file()}
         raise RuntimeError('当前 VPS 尚未安装 Safe Code API 管理服务。')
     if action == 'public_status':
-        status = safe_code_api_admin(command, options)
+        query = options.copy()
+        bundled = query.pop('bundledGatewayRevision', None)
+        status = safe_code_api_admin(command, query)
+        if (type(bundled) is int and bundled >= 116 and status.get('backend') == 'cloudcli'
+                and status.get('gatewayRevision') == bundled):
+            status['gatewayComponentsOutdated'] = gateway_components_outdated(entry, bundled)
         return {**status, 'cloudcliConfigured':(Path(entry.pw_dir)/'.config/safe-code/cloudcli-gateway.json').is_file()}
     if action in ('model_catalog', 'project_catalog'):
         return safe_code_api_admin(command, options, timeout=27)
@@ -1699,6 +1831,20 @@ def gateway_public_origin(settings, hints):
 
 def gateway_install_files(options, folder):
     files=options.get('files')
+    web={}
+    if isinstance(files,dict) and any(name.startswith('web/') for name in files):
+        from gateway_web import SOURCES
+        if set(files)!=API_FILES|{'web/'+name for name in SOURCES}:
+            raise ValueError('网关管理网页组件不完整，请重新获取安装包。')
+        try:
+            for name in SOURCES:
+                data=files['web/'+name]
+                if not isinstance(data,str) or not 0<len(data)<=2*1024*1024:
+                    raise ValueError()
+                web[name]=base64.b64decode(data,validate=True)
+        except ValueError:
+            raise ValueError('网关管理网页组件损坏，请重新获取安装包。') from None
+        files={name:files[name] for name in API_FILES}
     if not isinstance(files,dict) or set(files)!=API_FILES or any(
         not isinstance(value,str) or len(value)>2*1024*1024 for value in files.values()
     ):
@@ -1709,6 +1855,17 @@ def gateway_install_files(options, folder):
         raise ValueError('Safe Code API 安装组件校验失败。')
     if run(['/usr/bin/python3', '-I', '-c', 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM'], check=False).returncode:
         apt(['python3-cryptography'])
+    return web
+
+def stage_gateway_web(entry, web, revision):
+    # This update must never provision a new public endpoint.
+    if not WEB_UNIT.exists() and not WEB_UNIT.is_symlink():
+        return contextlib.nullcontext()
+    if not web:
+        raise ValueError('安装包缺少网关管理网页，请更新 Safe Code 后重试。')
+    import gateway_web
+    log('正在准备与网关同版本的管理网页…')
+    return gateway_web.prepare(WEB_DIRECTORY,WEB_UNIT,entry.pw_name,web,revision,managed_service,run)
 
 def managed_service(unit, directory, user, start_arguments):
     # Refuse another installer, distro unit, or drop-in that redirects execution elsewhere.
@@ -1905,14 +2062,40 @@ def remove_managed_gateway_and_cloudcli(entry, command):
     return {'installed':False,'enabled':False,'cloudcliConfigured':False,'cloudcliUninstalled':True}
 
 
+def stage_cloudcli_release(staged):
+    """Use the same reviewed, integrity-locked tree on first install and on gateway upgrade."""
+    import gzip
+    try:
+        with gzip.open(Path(__file__).with_name('cloudcli-lock.json.gz'),'rb') as stream:
+            data=stream.read(2*1024*1024).replace(b'\r\n',b'\n')
+        if hashlib.sha256(data).hexdigest()!=CLOUDCLI_LOCK_SHA256:
+            raise ValueError()
+        lock=json.loads(data)
+        manifest=lock['packages']['']
+        if manifest['dependencies']['@cloudcli-ai/cloudcli']!=CLOUDCLI_VERSION:
+            raise ValueError()
+    except (ValueError,KeyError,OSError,EOFError):
+        raise RuntimeError('CloudCLI 安装清单校验失败，请重新连接最新版 Safe Code 后重试。') from None
+    staged.mkdir(mode=0o755)
+    (staged/'package.json').write_text(json.dumps(manifest))
+    (staged/'package-lock.json').write_bytes(data)
+    try:
+        install_locked_cloudcli(staged)
+        if not (staged/CLOUDCLI_ENTRYPOINT).is_file() or not (staged/CLOUDCLI_PACKAGE/'dist-server/server/modules/providers/list/codex/codex-cli.js').is_file():
+            raise RuntimeError()
+    except (OSError,RuntimeError,ValueError,subprocess.SubprocessError):
+        raise RuntimeError('准备 CloudCLI '+CLOUDCLI_VERSION+' 失败。请检查 npm 官方源连接、磁盘空间和 Node.js 后重试。') from None
+
 def stage_cloudcli_repair(cloud, staged):
-    node_root=API_DIRECTORY.parent/'node'
-    npm=node_root/'bin/npm'
     for name in ('package.json','package-lock.json'):
         source=cloud/name
         if source.is_symlink() or not source.is_file() or source.stat().st_uid!=0 or source.stat().st_mode&0o022:
             raise RuntimeError('未找到 Safe Code 安装的 CloudCLI 锁定清单。')
         shutil.copyfile(source,staged/name)
+    install_locked_cloudcli(staged)
+
+def install_locked_cloudcli(staged):
+    npm=API_DIRECTORY.parent/'node/bin/npm'
     locked=json.loads((staged/'package-lock.json').read_text())['packages']
     package='node_modules/@cloudcli-ai/cloudcli'
     version=locked.get(package,{}).get('version','')
@@ -1933,22 +2116,32 @@ def stage_cloudcli_repair(cloud, staged):
     install=[str(npm),'ci','--prefix',str(staged),'--userconfig','/dev/null','--globalconfig',str(global_config),
              '--no-audit','--no-fund','--prefer-offline']
     try:
-        run(install,env=env,timeout=360)
+        run(install,env=env,timeout=720)
     except RuntimeError as error:
         lacks_toolchain=any(not shutil.which(tool,path=env['PATH']) for tool in ('make','g++','python3'))
         if 'gyp ERR!' not in str(error) or not lacks_toolchain:
             raise
         log('CloudCLI 的原生依赖需要在本机编译，正在安装 Ubuntu 构建工具…')
         apt(['build-essential','python3'])
-        run(install,env=env,timeout=360)
+        run(install,env=env,timeout=720)
     current=json.loads((staged/package/'package.json').read_text())
     if current.get('name')!='@cloudcli-ai/cloudcli' or current.get('version')!=version:
         raise RuntimeError('CloudCLI 官方软件包版本与锁定清单不一致。')
+
+def stage_gateway_configurator(source, directory, work_python):
+    directory.chmod(0o755)
+    for name in ('configure_cloudcli.py', 'desktop_gateway.py', 'host_control_mcp.py'):
+        shutil.copyfile(source/name, directory/name)
+        (directory/name).chmod(0o644)
+    return [*work_python,'-B',str(directory/'configure_cloudcli.py')]
 
 def repair_safe_code_api(entry, command, options, work_python):
     if options.get('accepted') is not True or type(options.get('reinstallCloudCLI',False)) is not bool:
         raise ValueError('请先确认故障修复范围。')
     with_cloud=options.get('reinstallCloudCLI',False)
+    update_cloud=options.get('updateManagedCloudCLI',False)
+    if type(update_cloud) is not bool or (update_cloud and with_cloud):
+        raise ValueError('更新网关和重装 CloudCLI 不能同时执行，请重新选择操作。')
     cloud=API_DIRECTORY.parent/'cloudcli'
     cloud_unit=CLOUD_UNIT
     cloud_script=CLOUDCLI_ENTRYPOINT
@@ -1973,7 +2166,7 @@ def repair_safe_code_api(entry, command, options, work_python):
                             str(cloud.parent/'node/bin/node')+' '+str(cloud/cloud_script))
         with tempfile.TemporaryDirectory(prefix='desktop-api-repair-input-',dir=STATE) as folder:
             source=Path(folder)
-            gateway_install_files(options,source)
+            web=gateway_install_files(options,source)
             revision=installed_gateway_revision(source/'server.py')
             previous=installed_gateway_revision(API_DIRECTORY/'server.py')
             try:
@@ -1981,8 +2174,26 @@ def repair_safe_code_api(entry, command, options, work_python):
             except (OSError,RuntimeError,subprocess.TimeoutExpired):
                 running=0  # Repair also works when the daemon is down.
             check_gateway_revision(revision, previous, running, (API_DIRECTORY/'server.py').exists())
-            result = replace_gateway_programs(entry,command,source,state,work_python,revision,
-                                              (cloud,cloud_unit,cloud_script) if with_cloud else None)
+            # A repair can also install a newer server. Do not leave its old dashboard behind.
+            with contextlib.ExitStack() as stack:
+                publish=None
+                if update_cloud or revision!=previous:
+                    publish=stack.enter_context(stage_gateway_web(entry,web,revision))
+                if update_cloud and revision>=116:
+                    path=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='safe-code-cloudcli-')))
+                    configure=stage_gateway_configurator(source,path,work_python)
+                    cloud_changed=stack.enter_context(gateway_cloudcli_update(entry,configure,command,lambda:None))
+                    if not cloud_changed and previous==running==revision:
+                        status=safe_code_api_admin(command,{'action':'public_status'},timeout=3)
+                        if status.get('gatewayRevision')!=revision or status.get('backend')!='cloudcli':
+                            raise RuntimeError('网关状态已变化，请刷新后重试。')
+                        if status.get('enabled') and safe_code_api_admin(command,{'action':'settings'}).get('busy'):
+                            raise RuntimeError('网关仍有运行中或排队的请求，请等任务完成后重试。')
+                        # No service change is needed for the same revision's static site.
+                        if publish:publish()
+                        return status
+                result = replace_gateway_programs(entry,command,source,state,work_python,revision,
+                                                  (cloud,cloud_unit,cloud_script) if with_cloud else None,publish)
             migrate_default_cloudcli_memory_limit(entry)
             return result
 
@@ -2064,7 +2275,7 @@ def provision_gateway_devices(entry, state):
     run(['/usr/bin/python3','-B',str(programs/'device_service.py'),
          entry.pw_name,str(programs),str(state)],timeout=250)
 
-def replace_gateway_programs(entry, command, source, state, work_python, revision, cloud_install):
+def replace_gateway_programs(entry, command, source, state, work_python, revision, cloud_install, publish=None):
     log('正在准备所选版本的网关安装组件…')
     program=Path(tempfile.mkdtemp(prefix='.desktop-api-repair-',dir=API_DIRECTORY.parent))
     replacements=[(gateway_program_directory(),program)]
@@ -2129,17 +2340,21 @@ def replace_gateway_programs(entry, command, source, state, work_python, revisio
                     cloud_check = {'cloudcliPort': int(port), 'cloudcliNeedsSetup': json.loads(probe.stdout)['needsSetup']}
                 status=safe_code_api_admin(command,{'action':'public_status'},timeout=3)
                 if status.get('backend')=='cloudcli' and status.get('gatewayRevision')==revision:
-                    log('网关重装完成，服务检查通过。')
                     probe = run([*work_python,'-B',str(API_DIRECTORY/'configure_cloudcli.py'),
                                  '--validate-gateway-key'],timeout=8)
                     result = {**status, 'cloudcliReinstalled': bool(cloud_install), **cloud_check,
                               **json.loads(probe.stdout or '{}')}
                     protect_gateway_programs()
-                    return result
+                    break
             except (RuntimeError,subprocess.TimeoutExpired):
                 pass
             time.sleep(.5)
-        raise RuntimeError('重装后的网关或 CloudCLI 未通过就绪检查。')
+        else:
+            raise RuntimeError('重装后的网关或 CloudCLI 未通过就绪检查。')
+        log('网关检查通过，正在同步管理网页…' if publish else '网关重装完成，服务检查通过。')
+        if publish:
+            publish()
+        return result
     except Exception as error:
         if not stopped:
             raise
@@ -2148,6 +2363,10 @@ def replace_gateway_programs(entry, command, source, state, work_python, revisio
                 for unit in stopped:
                     run(['systemctl','stop',unit.name],timeout=30)
                 for target,backup in reversed(swapped):
+                    # The first successful readiness check may have moved the
+                    # program directory behind the protected relative link.
+                    if target==API_DIRECTORY and target.is_symlink():
+                        target=gateway_program_directory()
                     if target.exists():target.rename(backup/'failed')
                     if (backup/'previous').exists():(backup/'previous').rename(target)
                 run(['systemctl','daemon-reload'],timeout=15)
@@ -2163,6 +2382,148 @@ def replace_gateway_programs(entry, command, source, state, work_python, revisio
         if not keep_backups:
             for _,backup in replacements:
                 shutil.rmtree(backup)
+
+def gateway_components_outdated(entry, revision):
+    import gateway_web
+    # A missing/custom installation does not make the gateway unavailable.
+    probes = (lambda: gateway_web.outdated(WEB_DIRECTORY, WEB_UNIT, entry.pw_name, revision, managed_service, run),
+              lambda: managed_cloudcli_upgrade(entry, quiet=True) is not None)
+    for probe in probes:
+        try:
+            if probe():
+                return True
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            continue
+    return False
+
+def managed_cloudcli_upgrade(entry, *, quiet=False):
+    """Only replace stock, root-owned Safe Code installations. Keep external CloudCLI services untouched."""
+    app=API_DIRECTORY.parent/'cloudcli'
+    if not CLOUD_UNIT.is_file() or CLOUD_UNIT.is_symlink():
+        return None
+    stock=cloudcli_service_definition(entry.pw_name,entry.pw_dir)
+    unit=CLOUD_UNIT.read_text().replace(CLOUDCLI_LEGACY_MEMORY_LIMIT,'\n',1)
+    if unit not in (stock,stock.replace('Environment=HOST=127.0.0.1\n','Environment=HOST=0.0.0.0\n',1)):
+        if not quiet:log('已保留自定义 CloudCLI 服务，跳过自动升级。')
+        return None
+    workspace=Path(entry.pw_dir)
+    manifest=app/CLOUDCLI_PACKAGE/'package.json'
+    for path in (app,app/'node_modules',app/CLOUDCLI_PACKAGE.parent,app/CLOUDCLI_PACKAGE,manifest):
+        if path.is_symlink() or not path.exists() or path.stat().st_uid!=0 or path.stat().st_mode&0o022:
+            raise RuntimeError('无法核对受管 CloudCLI 文件的归属，请先修复 CloudCLI 安装。')
+    try:
+        package=json.loads(manifest.read_text())
+        version=package['version']
+        if package['name']!='@cloudcli-ai/cloudcli' or not re.fullmatch(r'\d+\.\d+\.\d+',version):
+            raise ValueError()
+    except (ValueError,TypeError,KeyError):
+        raise RuntimeError('无法识别受管 CloudCLI 版本，请先检查 CloudCLI 安装。') from None
+    if tuple(map(int,version.split('.')))>=tuple(map(int,CLOUDCLI_VERSION.split('.'))):
+        return None
+    managed_service(CLOUD_UNIT,workspace,entry.pw_name,f'{NODE_ROOT}/bin/node {app/CLOUDCLI_ENTRYPOINT}')
+    def setting(name):
+        return run(['systemctl','show','-p',name,'--value',CLOUD_UNIT.name],timeout=8).stdout.strip()
+    env=dict(pair.split('=',1) for pair in shlex.split(setting('Environment')) if '=' in pair)
+    database=workspace/'.local/state/safe-code-cloud/auth.db'
+    port=env.get('SERVER_PORT','')
+    if (setting('EnvironmentFiles') or env.get('HOME')!=str(workspace) or env.get('DATABASE_PATH')!=str(database)
+            or database.resolve()!=database or not database.is_file() or not port.isdecimal() or not 1<=int(port)<=65535):
+        raise RuntimeError('无法确认 CloudCLI 的工作目录、数据库或端口，未替换程序。请检查服务配置。')
+    return version,int(port)
+
+def check_cloudcli_change(configure,port,*,upgraded=False):
+    try:
+        probe=run([*configure,'--probe-managed-cloudcli',str(port),'after' if upgraded else 'before'],
+                  check=False,timeout=24)
+        if probe.returncode:raise ValueError()
+        result=json.loads(probe.stdout)
+        if type(result.get('web')) is not bool:raise ValueError()
+        if upgraded:return
+        if result['web']:
+            if type(result.get('busy')) is not bool:raise ValueError()
+            busy=result['busy']
+        else:
+            # Older API-only installations have no web session-list credential.
+            pid=run(['systemctl','show','-p','MainPID','--value',CLOUD_UNIT.name],timeout=8).stdout.strip()
+            if not pid.isdecimal() or int(pid)<=1:raise ValueError()
+            tasks=list(Path('/proc',pid,'task').iterdir())
+            if not tasks:raise ValueError()
+            busy=any((task/'children').read_text().strip() for task in tasks)
+    except (ValueError,OSError,RuntimeError,AttributeError,subprocess.SubprocessError):
+        if upgraded:raise RuntimeError('升级后的 CloudCLI 未通过 Safe Code API 兼容性检查。') from None
+        raise RuntimeError('无法确认 CloudCLI 会话是否空闲，请检查网页授权和服务状态后重试。') from None
+    if busy:
+        raise RuntimeError('CloudCLI 仍有运行中的任务，请等会话空闲后再更新网关。')
+
+@contextlib.contextmanager
+def gateway_cloudcli_update(entry,configure,command,rollback_config):
+    app=API_DIRECTORY.parent/'cloudcli'
+    stage=None
+    yielded=paused=stopped=saved=swapped=keep=False
+    backup=secrets.token_hex(16)
+    def snapshot(action):
+        user_files('cloud_snapshot','.local/state/safe-code-cloud/auth.db',action=action,id=backup)
+    def idle():
+        if command and safe_code_api_admin(command,{'action':'public_status'}).get('enabled'):
+            if safe_code_api_admin(command,{'action':'settings'}).get('busy'):
+                raise RuntimeError('网关仍有运行中或排队的请求，请等任务完成后重试。')
+    try:
+        plan=managed_cloudcli_upgrade(entry)
+        if not plan:
+            yielded=True
+            yield False
+            return
+        previous,port=plan
+        log(f'正在准备 CloudCLI {previous} → {CLOUDCLI_VERSION}，原服务继续运行…')
+        check_cloudcli_change(configure,port)
+        stage=Path(tempfile.mkdtemp(prefix='.cloudcli-upgrade-',dir=app.parent))
+        stage_cloudcli_release(stage/'new')
+        if managed_cloudcli_upgrade(entry)!=plan:
+            raise RuntimeError('准备期间 CloudCLI 版本或配置已变化，请刷新后重试。')
+        check_cloudcli_change(configure,port)
+        idle()
+        if command:
+            paused=True
+            run(['systemctl','stop',API_UNIT.name],timeout=30)
+        stopped=True
+        run(['systemctl','stop',CLOUD_UNIT.name],timeout=30)
+        snapshot('save')
+        saved=True
+        app.rename(stage/'previous')
+        swapped=True
+        (stage/'new').rename(app)
+        run(['systemctl','start',CLOUD_UNIT.name],timeout=30)
+        wait_for_cloudcli_start(port)
+        check_cloudcli_change(configure,port,upgraded=True)
+        yielded=True
+        yield True
+        log('CloudCLI 已升级至 '+CLOUDCLI_VERSION+'，网关接入检查通过。')
+    except BaseException as error:
+        try:
+            if swapped:
+                run(['systemctl','stop',CLOUD_UNIT.name],timeout=30)
+                if app.exists():app.rename(stage/'failed')
+                (stage/'previous').rename(app)
+                snapshot('restore')
+                saved=False
+            if not yielded:rollback_config()
+            if stopped:
+                run(['systemctl','start',CLOUD_UNIT.name],timeout=30)
+                wait_for_cloudcli_start(port)
+            if paused:run(['systemctl','start',API_UNIT.name],timeout=30)
+        except (RuntimeError,OSError,ValueError,subprocess.SubprocessError):
+            keep=True
+            raise RuntimeError('CloudCLI 或网关回退未完成，已保留现场。请检查受管服务及升级备份后再试。') from error
+        if stopped:
+            detail=deployment_error_text(error) if yielded else '请检查网页授权、数据库和服务日志后重试。'
+            raise RuntimeError('CloudCLI 与网关联合更新失败，已恢复原服务。'+detail) from error
+        raise
+    finally:
+        if not keep and saved:
+            try:snapshot('discard')
+            except (RuntimeError,OSError,subprocess.SubprocessError):
+                log('CloudCLI 临时备份未能清理，请检查工作用户的数据库目录。')
+        if not keep and stage:shutil.rmtree(stage,ignore_errors=True)
 
 def install_safe_code_api(entry, command, options, work_python):
     if options.get('accepted') is not True:
@@ -2204,13 +2565,14 @@ def install_safe_code_api(entry, command, options, work_python):
                 component = API_DIRECTORY/name
                 if component.is_symlink() or not component.is_file() or component.stat().st_uid != 0 or component.stat().st_mode & 0o022:
                     raise RuntimeError('现有网关的授权组件异常，请先修复网关程序。')
-        with tempfile.TemporaryDirectory(prefix='desktop-api-install-',dir=STATE) as folder:
+        with tempfile.TemporaryDirectory(prefix='desktop-api-install-',dir=STATE) as folder, contextlib.ExitStack() as stack:
             source = API_DIRECTORY if authorization_only else Path(folder)
             if not authorization_only:
-                gateway_install_files(options, source)
+                web=gateway_install_files(options, source)
                 candidate_revision = installed_gateway_revision(source/'server.py')
                 check_gateway_revision(candidate_revision, previous_revision,
                                        existing.get('gatewayRevision') if upgrading else None, upgrading)
+                publish=stack.enter_context(stage_gateway_web(entry,web,candidate_revision))
             # Stage code under a root-owned directory and send credentials only over stdin.
             supplied = options.get('cloudcli') or {}
             if not isinstance(supplied,dict) or not supplied.keys() <= {'apiKey','login'}:
@@ -2229,11 +2591,7 @@ def install_safe_code_api(entry, command, options, work_python):
                 REDACTIONS.append(login['password'])
             with tempfile.TemporaryDirectory(prefix='safe-code-cloudcli-') as preflight:
                 path = Path(preflight)
-                path.chmod(0o755)
-                for name in config_modules:
-                    shutil.copyfile(source/name, path/name)
-                    (path/name).chmod(0o644)
-                configure = [*work_python,'-B',str(path/'configure_cloudcli.py')]
+                configure = stage_gateway_configurator(source,path,work_python)
                 config_path = work_home/'.config/safe-code/cloudcli-gateway.json'
                 needs_websocket = bool(login)
                 if CLOUD_UNIT.is_file() or not config_path.is_file():
@@ -2315,34 +2673,42 @@ def install_safe_code_api(entry, command, options, work_python):
                             rollback_config()
                             restart_gateway_and_read_status(command, previous_revision)
                             raise RuntimeError('网关未能加载网页授权，已恢复之前的配置。') from None
-                    return installed(upgrade_safe_code_api(command, source, rollback_config, entry))
-                try:
-                    run(['/bin/bash',str(Path(folder)/'install.sh'),entry.pw_name,bind,'45143'],
-                        env={**os.environ,'SAFECODE_INITIAL_API_INSTALL':'1'},timeout=250)
-                    deadline=time.monotonic()+8
-                    while time.monotonic()<deadline:
-                        try:
-                            state = safe_code_api_admin(command,status,timeout=2)
-                            if state.get('backend')=='cloudcli' and state.get('gatewayRevision')==candidate_revision:
-                                break
-                        except (RuntimeError,subprocess.TimeoutExpired):
-                            pass
-                        time.sleep(.25)
+                # Older online packages do not have the management probe. Credential-only reloads exit above.
+                promotion=(gateway_cloudcli_update(entry,configure,command if upgrading else None,rollback_config)
+                           if candidate_revision>=116 else contextlib.nullcontext(False))
+                with promotion as cloud_changed:
+                    if upgrading:
+                        state=upgrade_safe_code_api(command, source, rollback_config, entry, defer_recovery=cloud_changed,
+                                                    publish=publish)
                     else:
-                        raise RuntimeError('CloudCLI 网关未能启动或版本不匹配，请检查 VPS 上的服务日志。')
-                    result=installed(state)
-                    protect_gateway_programs()
-                    return result
-                except (RuntimeError,OSError,subprocess.TimeoutExpired):
-                    if API_UNIT.is_file():
-                        try:run(['systemctl','disable','--now',API_UNIT.name],timeout=12)
-                        except (RuntimeError,OSError,subprocess.TimeoutExpired) as error:
-                            raise RuntimeError('Safe Code API 安装失败，VPS 服务未能回退，请检查该服务的状态。') from error
-                        API_UNIT.unlink()
-                        run(['systemctl','daemon-reload'],check=False,timeout=8)
-                    if API_DIRECTORY.is_dir():shutil.rmtree(API_DIRECTORY)
-                    rollback_config()
-                    raise
+                        try:
+                            run(['/bin/bash',str(Path(folder)/'install.sh'),entry.pw_name,bind,'45143'],
+                                env={**os.environ,'SAFECODE_INITIAL_API_INSTALL':'1'},timeout=250)
+                            deadline=time.monotonic()+8
+                            while time.monotonic()<deadline:
+                                try:
+                                    state = safe_code_api_admin(command,status,timeout=2)
+                                    if state.get('backend')=='cloudcli' and state.get('gatewayRevision')==candidate_revision:
+                                        break
+                                except (RuntimeError,subprocess.TimeoutExpired):
+                                    pass
+                                time.sleep(.25)
+                            else:
+                                raise RuntimeError('CloudCLI 网关未能启动或版本不匹配，请检查 VPS 上的服务日志。')
+                            protect_gateway_programs()
+                            if publish:
+                                publish()
+                        except (RuntimeError,OSError,subprocess.TimeoutExpired):
+                            if API_UNIT.is_file():
+                                try:run(['systemctl','disable','--now',API_UNIT.name],timeout=12)
+                                except (RuntimeError,OSError,subprocess.TimeoutExpired) as error:
+                                    raise RuntimeError('Safe Code API 安装失败，VPS 服务未能回退，请检查该服务的状态。') from error
+                                API_UNIT.unlink()
+                                run(['systemctl','daemon-reload'],check=False,timeout=8)
+                            if API_DIRECTORY.is_dir():shutil.rmtree(API_DIRECTORY)
+                            rollback_config()
+                            raise
+                return installed(state)
 
 def restart_gateway_and_read_status(command, revision=None, require_web_login=False):
     run(['systemctl','restart',API_UNIT.name],timeout=30)
@@ -2359,7 +2725,7 @@ def restart_gateway_and_read_status(command, revision=None, require_web_login=Fa
         time.sleep(.25)
     raise RuntimeError('CloudCLI 网关未能通过启动检查。')
 
-def upgrade_safe_code_api(command, source, rollback_config, entry):
+def upgrade_safe_code_api(command, source, rollback_config, entry, *, defer_recovery=False, publish=None):
     names = sorted(name for name in API_FILES if name.endswith('.py'))
     original = {}
     for name in names:
@@ -2377,8 +2743,10 @@ def upgrade_safe_code_api(command, source, rollback_config, entry):
             log('设备服务尚未就绪。请在网关设置中运行故障修复后配对设备。')
         result=restart_gateway_and_read_status(command,installed_gateway_revision(source/'server.py'))
         protect_gateway_programs()
+        if publish:
+            publish()
         return result
-    except (OSError,RuntimeError,subprocess.TimeoutExpired):
+    except (OSError,RuntimeError,subprocess.TimeoutExpired) as error:
         for name,data in original.items():
             target=API_DIRECTORY/name
             if data is None:
@@ -2386,8 +2754,9 @@ def upgrade_safe_code_api(command, source, rollback_config, entry):
             else:
                 write_api_component(target,data)
         rollback_config()
-        run(['systemctl','restart',API_UNIT.name],timeout=30)
-        raise RuntimeError('CloudCLI 网关更新失败，已恢复之前的网关组件。') from None
+        if not defer_recovery:run(['systemctl','restart',API_UNIT.name],timeout=30)
+        detail=deployment_error_text(error) if publish else ''
+        raise RuntimeError(detail+'CloudCLI 网关更新失败，已恢复之前的网关组件。') from None
 
 def write_api_component(target, data):
     with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as stream:
@@ -2704,7 +3073,12 @@ def start_job(request):
     request={**request,'background':False,'jobId':job}
     write(directory/'request.json',json.dumps(request),0o600)
     write(directory/'metadata.json',json.dumps({'jobId':job,'operation':operation,'created':time.time()}),0o600)
-    for name in ['agent.py','network.py','socks_egress.py']:
+    modules=['agent.py','network.py','socks_egress.py']
+    if operation=='safe_code_api_repair' and request.get('options',{}).get('action')=='repair':
+        modules.extend(['gateway_web.py','browser-bridge.js'])
+    if operation=='cloud' or (operation=='safe_code_api_repair' and request.get('options',{}).get('updateManagedCloudCLI')):
+        modules.append('cloudcli-lock.json.gz')
+    for name in modules:
         shutil.copy2(Path(__file__).parent/name,directory/name);(directory/name).chmod(0o600)
     write(directory/'output.log','',0o600)
     run(['systemd-run','--quiet','--collect','--unit=safe-code-job-'+job,'--property=Type=exec','--property=StandardOutput=append:'+str(directory/'output.log'),'--property=StandardError=append:'+str(directory/'output.log'),'/usr/bin/python3','-u',str(directory/'agent.py'),str(directory/'request.json')])
@@ -2772,6 +3146,20 @@ def poll_job(job,offset):
 def main():
     global JOB_DIR
     require_ubuntu() # 必须先检查系统，再创建任何目录或写入配置。
+    if sys.argv[1]=='--codex-login':
+        if os.geteuid()!=0:raise RuntimeError('需要安装管理员权限。')
+        import codex_login
+        try:
+            secure_root_directory(STATE,0o700)
+            state=codex_login.sign_in(codex_login_command(),STATE/'codex-login.lock')
+        except Exception:
+            state='failed'
+        # Login does not require a gateway. Older versions keep their periodic refresh.
+        if state=='signedIn':
+            with contextlib.suppress(OSError,RuntimeError,ValueError,subprocess.TimeoutExpired):
+                safe_code_api({'action':'codex_login_complete'})
+        codex_login.emit(state)
+        return
     if sys.argv[1]=='--gateway-stdin':
         if os.geteuid()!=0:raise RuntimeError('需要安装管理员权限。')
         result(safe_code_api(json.load(sys.stdin.buffer)));return
@@ -2782,7 +3170,8 @@ def main():
         if os.geteuid()!=0:raise RuntimeError('需要安装管理员权限。')
         result(poll_job(sys.argv[2],sys.argv[3]));return
     request_path=Path(sys.argv[1])
-    request=json.loads(request_path.read_text())
+    query={'--inspect':'inspect','--codex-login-status':'codex_login_status'}.get(sys.argv[1])
+    request={'op':query} if query else json.loads(request_path.read_text())
     if (request.get('op') == 'safe_code_api' and (request.get('options') or {}).get('cloudcli')
         and request_path.parent == Path(__file__).parent and re.fullmatch(r'request-[0-9a-f]{32}\.json', request_path.name)):
         request_path.unlink(missing_ok=True)
@@ -2809,6 +3198,9 @@ def main():
         require_desktop_services()
         result(account());return
     if op=='account_info':result(account());return
+    if op=='codex_login_status':
+        import codex_login
+        result(codex_login.status(codex_login_command()));return
     if op=='list_directories':result(list_directories(request.get('options') or {}));return
     if op=='create_directory':result(create_directory(request.get('options') or {}));return
     if op=='safe_code_api_repair':
@@ -2861,10 +3253,10 @@ def main():
         if op=='mount_apply':result(apply_mounts(options));return
         if op=='mount_recover':result(apply_mounts(options,recover=True));return
         if op=='mount_remove':result(remove_mounts(options));return
-        mapping={'account':setup_account,'localization':setup_locale,'desktop':setup_desktop,'chrome':setup_chrome,'input':setup_input,'input_remove':remove_input,'claude':setup_claude,'ssh':setup_ssh,'mount_install':install_mount,'cloud':setup_cloud,'cloud_public':setup_cloud_public,'cloud_setup':setup_cloud_onboarding}
+        mapping={'account':setup_account,'localization':setup_locale,'desktop':setup_desktop,'chrome':setup_chrome,'input':setup_input,'input_remove':remove_input,'claude':setup_claude,'codex':setup_codex,'ssh':setup_ssh,'mount_install':install_mount,'cloud':setup_cloud,'cloud_public':setup_cloud_public,'cloud_setup':setup_cloud_onboarding}
         if op not in mapping:raise RuntimeError('未知部署操作。')
         log('开始部署：'+op)
-        if (op=='account' and not read_config()) or op in ['localization','desktop','chrome','input','claude','cloud','mount_install']:
+        if (op=='account' and not read_config()) or op in ['localization','desktop','chrome','input','claude','codex','cloud','mount_install']:
             prepare_system()
         mapping[op](options)
         result(inspect())

@@ -20,7 +20,7 @@ if(args.Contains("--update-live")){
  finally{Directory.Delete(directory,true);File.Delete(config);}return;
 }
 if(args.Contains("--live")){
- File.WriteAllText(config,"{\"feedbackBaseUrl\":\"https://safecode.tommukan.dpdns.org/\"}");
+ File.WriteAllText(config,"{\"feedbackBaseUrl\":\"https://safecode.dpdns.org/\"}");
  try{using var live=new ClientServices(directory);await live.SetConsentAsync(true,true);await live.SetConsentAsync(true,true);using var saved=JsonDocument.Parse(File.ReadAllText(Path.Combine(directory,"usage-preferences.json")));string sid=saved.RootElement.GetProperty("installationId").GetString()!;string marker="SafeCode integration test "+Guid.NewGuid().ToString();await live.SetConsentAsync(false,false);await live.SendFeedbackAsync(marker,default);Console.WriteLine(JsonSerializer.Serialize(new{sid,marker,feedbackSent=true}));}
  finally{Directory.Delete(directory,true);File.Delete(config);}return;
 }
@@ -64,6 +64,23 @@ try{
  login.Save(newer);
  Assert(login.Load()==newer,"recovered login could not be replaced");
  Assert(!Encoding.UTF8.GetString(File.ReadAllBytes(savedPath)).Contains(newer.Password),"saved password was written in clear text");
+ var extra=newer with{Port=22};
+ login.Save(extra);
+ login.SetNote(newer.Host.ToUpperInvariant(),newer.Username,newer.Port,"  west fixture  ");
+ Assert(login.Load()==extra && login.List()[0].Note=="" && login.List()[1].Note=="west fixture","note changed active login or port");
+ Assert(!Encoding.UTF8.GetString(File.ReadAllBytes(savedPath)).Contains("west fixture"),"unencrypted note");
+ login.Save(newer);
+ Assert(login.List()[0].Note=="west fixture" && login.Find(extra.Host,extra.Username,extra.Port)==extra,"server note did not survive switching");
+ var moved=newer with{Host="moved.example",Password="fixture-replaced"};
+ login.Save(moved,newer);
+ Assert(login.List().First().Note=="west fixture" && login.Load()==moved,"address change lost note");
+ login.SetNote(moved.Host,moved.Username,moved.Port,"");
+ Assert(login.List().All(p=>p.Note.Length==0),"note did not clear");
+ foreach(var invalid in new[]{"line\nbreak",new string('x',65)}){
+  try{login.SetNote(moved.Host,moved.Username,moved.Port,invalid);throw new Exception("invalid note allowed");}
+  catch(InvalidOperationException){}
+ }
+ Assert(!JsonSerializer.Serialize(login.List()).Contains(moved.Password),"profile leak");
 
  foreach (var unsupportedCount in new[] {
   """{"type":"error","error":{"type":"not_found_error","code":"token_count_unsupported","message":"translated"}}""",

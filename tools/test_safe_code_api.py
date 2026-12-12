@@ -251,6 +251,69 @@ class SafeCodeApiTest(unittest.TestCase):
         self.registry.update(first, '', 0, developer_mode=True)
         self.assertEqual(self.registry.desktop_policy(first), (True, False))
 
+    def test_codex_uses_live_model_policy_without_developer_access(self):
+        first, second, third = self.digests
+        registry = self.registry
+        for key in (first, second):
+            self.assertTrue(registry.codex_allowed(key))
+            self.assertEqual(registry.desktop_policy(key), (False, False))
+        self.assertFalse(registry.codex_allowed(third))
+        registry.update(first, '', 0, allowed_models=json.dumps(['sonnet']), developer_mode=True)
+        self.assertFalse(registry.codex_allowed(first))
+        registry.update(first, '', 0, allowed_models=json.dumps(['safecode-codex-gpt-example']), developer_mode=False)
+        self.assertTrue(KeyRegistry(self.root).codex_allowed(first))
+        registry.update(first, '', 0, expires_at=1)
+        self.assertFalse(registry.codex_allowed(first))
+        registry.update(first, '', 0, expires_at=None)
+        registry.revoke(first)
+        self.assertFalse(registry.codex_allowed(first))
+        self.assertTrue(registry.codex_allowed(second))
+
+    def test_codex_legacy_binding_is_only_rollback_metadata(self):
+        first, second, _ = self.digests
+        registry = KeyRegistry(self.root, legacy_codex_key=first)
+        self.assertEqual(registry.codex_owner(), first)
+        registry.update(first, '', 0, allowed_models=json.dumps(['opus']))
+        self.assertFalse(registry.codex_allowed(first))
+        self.assertTrue(registry.codex_allowed(second))
+        registry.revoke(first)
+        self.assertIsNone(registry.codex_owner())
+
+    def test_codex_login_schedules_sync_without_grants_and_rejects_stale_editor(self):
+        first, second, third = self.digests
+        public = object.__new__(server.PublicServer)
+        public.root = self.root
+        public.registry = self.registry
+        public.queue = server.RequestQueue(public.registry)
+        public.devices = server.Devices(self.root)
+        public.review_prompt = Mock()
+        public.config = {'cloudcli': {}}
+        (self.root/server.PUBLIC_ENABLED).touch()
+        (self.root/server.PUBLIC_ORIGIN).write_text('https://fixture.example')
+        public.next_codex_sync = 900
+        self.assertEqual(public.manage({'action':'codex_login_complete'}), {'scheduled':False})
+        self.assertEqual(public.next_codex_sync, 900)
+        public.config['cloudcli']['desktopQuestions'] = {'username':'fixture','password':'fixture'}
+        self.enterContext(patch.object(server, 'device_service_problem', return_value=None))
+        self.assertFalse(public.manage({'action':'list'})['codex_policy_supported'])
+        self.assertEqual(public.manage({'action':'codex_login_complete'}), {'scheduled':True})
+        self.assertEqual(public.next_codex_sync, 0)
+        self.assertIsNone(public.registry.codex_owner())
+        for action in ('issue', 'update'):
+            with self.assertRaisesRegex(ValueError, '按模型授权'):
+                public.manage({'action': action, 'id':first, 'codex_access':True})
+            with self.assertRaises(directory.DirectoryError):
+                directory.check_operation({'action':action, 'codex_access':True})
+        with self.assertRaises(directory.DirectoryError):
+            directory.check_operation({'action':'codex_login_complete'})
+        with patch.object(server, 'make_key', return_value=('fixture-ticket', third)):
+            public.manage({'action':'issue','allowed_models':['safecode-codex-gpt-example']})
+        self.assertTrue(public.codex_allowed(third))
+        self.assertEqual(public.registry.desktop_policy(third), (False, False))
+        public.manage({'action':'update', 'id':second, 'allowed_models':['sonnet']})
+        self.assertFalse(public.codex_allowed(second))
+        self.assertTrue(public.codex_allowed(first))
+
     def test_multi_gateway_routes_only_explicit_admin_actions(self):
         gateway = object.__new__(server.PublicServer)
         gateway.root = self.root
@@ -458,6 +521,114 @@ class SafeCodeApiTest(unittest.TestCase):
             finally:
                 canceled.set()
                 queue.wake()
+
+    def test_gpt_standard_prices_and_context_boundary(self):
+        for slug, rates in {
+            '6.3-astra': (8000, 40000, 400, 10000), '6.2-astra': (8000, 40000, 400, 10000),
+            '6.2-sol': (2000, 10000, 100, 2500), '6.1-sol': (2000, 10000, 100, 2500),
+            '6.1-terra': (1000, 5000, 50, 1250), '6-astra': (10000, 50000, 1000, 12500),
+            '6-sol': (2000, 10000, 200, 2500), '6-luna': (100, 500, 10, 125),
+            '5.6-luna': (200, 1200, 20, 250), '5.6-sol': (5000, 30000, 500, 6250),
+            '5.6-terra': (2000, 12000, 200, 2500), '5.5': (5000, 30000, 500, 5000),
+        }.items():
+            with self.subTest(slug=slug):
+                model = 'safecode-codex-gpt-' + slug
+                for i, rate in enumerate(rates):
+                    self.assertEqual(estimate(model, [int(j == i) for j in range(4)]), (rate, 0))
+                normal = 270000*rates[0] + 1000*(rates[2]+rates[3])
+                self.assertEqual(estimate(model, [270000, 1, 1000, 1000]), (normal+rates[1], 0))
+                self.assertEqual(estimate(model, [270000, 1, 1001, 1000]),
+                                 (2*(normal+rates[2])+3*rates[1]//2, 0))
+                self.assertEqual(estimate(model, [10**6, 0, 0, 0], historical=True), (10**6*rates[0], 0))
+        self.assertEqual(estimate('gpt-6.3-astra', [0, 0, 0, 3], twelve_hour_writes=2), (50000, 0))
+        for unknown in ('safecode-codex-gpt-6.3-astra-extra', 'gpt-6.3', 'safecode-codex-gpt-example'):
+            self.assertEqual(estimate(unknown, [1, 2, 3, 4]), (0, 10))
+
+    def test_gpt_unpriced_upgrade_is_atomic_and_does_not_recharge(self):
+        first, second, _ = self.digests
+        gpt = 'safecode-codex-gpt-6.3-astra'
+        self.registry.update(first, '', 0, budget_nanos=2_000_000_000)
+        with self.registry.connect() as db:
+            for key, model, tokens, cost, unknown in (
+                    (first, gpt, [150000, 965, 0, 0], 0, 150965),
+                    (first, 'safecode-codex-gpt-other', [9, 3, 0, 0], 0, 12),
+                    (second, gpt, [210000, 3, 100000, 0], 0, 310003),
+                    (second, 'claude-sonnet-5-5', [1, 2, 3, 4], 73, 0)):
+                self.registry._upsert_usage(db, key, model, 3, 1, tokens, 42, cost, unknown)
+        self.assertEqual(self.registry.balance(first)['used_nanos'], 0)
+        for _ in range(2):
+            registry = KeyRegistry(self.root)
+            balance = registry.balance(first)
+            self.assertEqual(balance['used_nanos'], 1_238_600_000)
+            self.assertEqual(balance['remaining_nanos'], 761_400_000)
+            self.assertEqual(sum(m['unpriced_tokens'] for m in balance['models']), 12)
+            self.assertEqual(registry.balance(second)['used_nanos'], 1_720_120_073)
+        registry.record(first, 'safecode-claude-desktop-ultra/6.3-astra', False, {'output_tokens': 20000})
+        registry = KeyRegistry(self.root)
+        self.assertTrue(registry.balance_exhausted(first))
+        self.assertEqual(registry.balance(first)['remaining_nanos'], 0)
+        row, = [r for r in registry.usage(first) if r['model'] == gpt]
+        self.assertEqual((row['requests'], row['failures'], row['cost_nanos'], row['unpriced_tokens']),
+                         (4, 1, 2_038_600_000, 0))
+
+    def test_gpt_rollback_settles_only_the_new_legacy_counts(self):
+        key, model = self.digests[0], 'safecode-codex-gpt-6.3-astra'
+        self.registry.record(key, model, False, {'input_tokens':300000,'output_tokens':8})
+        paid = self.registry.balance(key)['used_nanos']
+        self.assertEqual(paid, 300000*16000+8*60000)
+        for i in (1, 2):
+            with self.registry.connect() as db:
+                self.registry._upsert_usage(db, key, model, 1, 0, [9, 7, 0, 0], 20, 0, 16)
+            for _ in range(2):
+                registry = KeyRegistry(self.root)
+                self.assertEqual(registry.balance(key)['used_nanos'], paid+i*(9*8000+7*40000))
+        registry.revoke(key)
+        registry.delete(key)
+        with registry.connect() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM codex_billed_counts WHERE key_id=?', (key,)).fetchone())
+
+    def test_codex_turn_separates_cache_and_prices_each_call_once(self):
+        native = '019af27c-51a4-73e3-bb3d-126456789abc'
+        path = self.root/'.codex/sessions/2026/12/12'/('rollout-example-'+native+'.jsonl')
+        path.parent.mkdir(parents=True)
+        model = 'gpt-6.3-astra'
+        events = []
+        def emit(kind, **data):
+            events.append(json.dumps({'timestamp':'2026-12-12T04:00:01Z',
+                         'type':'turn_context' if kind == 'turn_context' else 'event_msg',
+                         'payload':dict(type=kind, **data)}))
+        emit('task_started', turn_id='test')
+        emit('turn_context', model=model, turn_id='test')
+        def sample(total, value, output, read, write):
+            emit('token_count', info={'total_token_usage':dict(input_tokens=total, output_tokens=total//1000),
+                 'last_token_usage':dict(input_tokens=value, output_tokens=output, cached_input_tokens=read,
+                                         cache_write_input_tokens=write, reasoning_output_tokens=31)})
+        sample(205000, 200000, 200, 4500, 100)
+        sample(205000, 200000, 200, 4500, 100)
+        sample(405000, 200000, 200, 99000, 125)
+        emit('task_complete', turn_id='test')
+        path.write_text('\n'.join(events)+'\n')
+        def read(**kwargs):
+            params = dict(home=self.root, native=native, model=model, dispatch_ms=1, reported=(405000,405))
+            return server.codex_turn_usage(**{**params, **kwargs})
+        totals, calls = read()
+        self.assertEqual(totals, (405000, 405))
+        self.assertEqual(calls, [(195400, 200, 4500, 100), (100875, 200, 99000, 125)])
+        self.assertEqual(read(reported=(0,0)), (totals, calls))
+        for mismatch in (dict(reported=(405000,404)), dict(model='gpt-6.2-sol'), dict(native='../file'),
+                         dict(dispatch_ms=2000000000000)):
+            self.assertIsNone(read(**mismatch))
+        key = self.digests[0]
+        self.registry.record(key, 'safecode-codex-'+model, False, dict(zip(server.TOKEN_FIELDS, map(sum, zip(*calls)))),
+                             codex_calls=calls)
+        self.assertEqual(self.registry.balance(key)['used_nanos'], 296275*8000+400*40000+103500*400+225*10000)
+        path.write_text('\n'.join(events[:-1]))
+        self.assertIsNone(read())
+        path.write_text('\n'.join(events).replace('"cached_input_tokens": 4500', '"cached_input_tokens": 200001'))
+        self.assertIsNone(read())
+        other = path.rename(self.root/'other')
+        path.symlink_to(other)
+        self.assertIsNone(read())
 
     def test_official_rates_and_historical_migration(self):
         self.assertEqual(estimate('claude-opus-5-5[1m]', [1_000_000]*4, one_hour_writes=500_000),
@@ -711,6 +882,9 @@ class SafeCodeApiTest(unittest.TestCase):
             issued = agent.safe_code_api({'action':'issue', 'hints':hints, 'note':'fixture'})
             self.assertEqual(issued, {'ticket':'fixture'})
             options = {'action':'ticket_endpoint', 'hints':hints, 'keyId':key_id}
+            self.assertEqual(agent.safe_code_api({'action':'gateway_certificate'}), {'pin':pin})
+            with self.assertRaisesRegex(RuntimeError,'远程网关'):
+                agent.safe_code_api({'action':'gateway_certificate','gateway_target':'a'*32})
             self.assertEqual(agent.safe_code_api(options), {'origin':origin, 'pin':pin})
             check = {'action':'key_host_reuse', 'keyId':key_id, 'pin':pin}
             self.assertEqual(agent.safe_code_api(check), {'allowed':True})
@@ -744,6 +918,43 @@ class SafeCodeApiTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 server.open_public_server(self.root, saved)
             listen.assert_called_once()
+
+    def test_plan_refresh_preserves_claude_and_isolates_codex_cache(self):
+        gateway = server.PublicServer.__new__(server.PublicServer)
+        gateway.config = {'cloudcli': {'desktopQuestions': True}}
+        gateway.codex_usage_lock = threading.Lock()
+        gateway.codex_subscription_path = self.root/'codex-sample'
+        gateway.last_codex_check = float('-inf')
+        gateway.codex_subscription = {}
+        gateway.subscription = {'state': 'unavailable', 'windows': {}}
+        gateway.refresh_subscription = Mock(return_value=gateway.subscription)
+        sample = {'state': 'available', 'source': 'cloudcli_plugin', 'sampled_at': 10,
+                  'windows': {'seven_day': {'used': 22, 'resets_at': 200}}}
+        gateway.read_codex_subscription = Mock(side_effect=[sample, PluginUsageUnavailable('busy','稍后重试',True)])
+        with patch.object(server, 'codex_account_models', return_value={'gpt-example': []}):
+            value = gateway.refresh_plan_limits()
+            self.assertEqual(value, {**gateway.subscription, 'codex': sample})
+            self.assertEqual(gateway.refresh_plan_limits(minimum_interval=60), value)
+            self.assertEqual(gateway.refresh_plan_limits()['codex']['state'], 'stale')
+            self.assertEqual(json.loads(gateway.codex_subscription_path.read_text()), sample)
+            self.assertEqual(gateway.subscription['windows'], {})
+
+    def test_codex_plan_is_independent_and_does_not_require_five_hours(self):
+        from claude_usage import codex_subscription
+        registry = {'plugins': [{'name': 'codex-usage', 'enabled': True}]}
+        week = {'windowDurationMins': 10080, 'usedPercent': 22, 'resetsAt': '2099-12-19T04:00:52.000Z'}
+        short = dict(week, windowDurationMins=300, usedPercent=0.5)
+        bad = dict(week, usedPercent=True)
+        for rows in ([week], [week, short], [short, bad]):
+            read = Mock(side_effect=[registry, {'limits': [
+                {'id': 'unrelated', 'windows': [short]}, {'id': 'codex', 'windows': rows, 'credits': 'private'}]}])
+            limits = codex_subscription(read)
+            self.assertEqual(set(limits['windows']), {('five_hour' if r is short else 'seven_day') for r in rows if r is not bad})
+            self.assertNotIn('private', str(limits))
+            self.assertEqual(read.call_args.args, ('GET', '/api/plugins/codex-usage/rpc/rate-limits'))
+        for invalid in ([], [bad], [dict(week, resetsAt='2020-01-01T00:00:00Z')], [dict(short, usedPercent=101)]):
+            with self.assertRaises(PluginUsageUnavailable):
+                codex_subscription(Mock(side_effect=[registry, {'limits': [{'id': 'codex', 'windows': invalid}]}]))
 
     def test_usage_plugin_maps_the_two_account_windows_and_keeps_measurement_time(self):
         sampled = int(time.time())
@@ -1450,6 +1661,7 @@ class SafeCodeApiTest(unittest.TestCase):
                 web_request = Mock(side_effect=[registry, sample, registry, CloudCliError('fixture limit', 429), {'plugins': []}])
                 backend = SimpleNamespace(web_request=web_request)
                 with patch.dict(public.config['cloudcli'], {'desktopQuestions': {'fixture': True}}), \
+                        patch.object(server, 'codex_account_models', return_value={}), \
                         patch.object(public, 'cloudcli_management_backend', return_value=backend), \
                         patch.dict(os.environ, {}, clear=True):
                     self.assertEqual(manage('list', details=True)['subscription'], runtime['subscription'])

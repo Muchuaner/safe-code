@@ -11,24 +11,46 @@ internal sealed class SavedLoginStore(string path, Func<byte[], byte[]> protect,
     internal bool Exists => File.Exists(path) || File.Exists(backup);
 
     // The top-level fields retain the single-login format for older clients.
+    private sealed record Entry(string Host, string Username, string Password, int Port = 22, string Note = "")
+    {
+        internal ConnectionSettings Settings() => new(Host, Username, Password, Port);
+    }
     private sealed record Document(string Host, string Username, string Password, int Port = 22,
-                                   ConnectionSettings[]? Profiles = null);
+                                   Entry[]? Profiles = null, string Note = "");
     private static readonly object Sync = new();
 
-    internal ConnectionSettings? Load() => ReadProfiles().FirstOrDefault();
+    internal ConnectionSettings? Load() => ReadProfiles().FirstOrDefault()?.Settings();
 
-    internal sealed record ServerProfile(string Host, string Username, int Port);
-    internal ServerProfile[] List() => ReadProfiles().Select(s => new ServerProfile(s.Host, s.Username, s.Port)).ToArray();
+    internal sealed record ServerProfile(string Host, string Username, int Port, string Note, bool Connected);
+    internal ServerProfile[] List(Func<string, string, int, bool>? connected = null) =>
+        ReadProfiles().Select(s => new ServerProfile(s.Host, s.Username, s.Port, s.Note,
+            connected?.Invoke(s.Host, s.Username, s.Port) == true)).ToArray();
+
+    internal string SetNote(string host, string username, int port, string note)
+    {
+        note = note.Trim();
+        if (note.Length > 64 || note.Any(char.IsControl))
+            throw new InvalidOperationException("请使用不超过 64 个字符的单行备注。");
+        lock (Sync)
+        {
+            var entries = ReadProfiles();
+            int index = Array.FindIndex(entries, s => Matches(s, host, username, port));
+            if (index < 0) throw new InvalidOperationException("本机没有这条登录记录，请重新登录服务器后再保存备注。");
+            entries[index] = entries[index] with { Note = note };
+            Persist(entries[0], entries[1..]);
+            return note;
+        }
+    }
 
     internal ConnectionSettings Find(string host, string username, int port) =>
-        ReadProfiles().FirstOrDefault(s => Matches(s, host, username, port))
+        ReadProfiles().FirstOrDefault(s => Matches(s, host, username, port))?.Settings()
         ?? throw new InvalidOperationException("这条服务器记录已不可用，请重新填写登录信息。");
 
-    private static bool Matches(ConnectionSettings item, string host, string username, int port) =>
+    private static bool Matches(Entry item, string host, string username, int port) =>
         string.Equals(item.Host, host, StringComparison.OrdinalIgnoreCase) &&
         item.Username == username && item.Port == port;
 
-    private ConnectionSettings[] ReadProfiles()
+    private Entry[] ReadProfiles()
     {
         Exception? fault = null;
         foreach (string candidate in new[] { path, backup })
@@ -50,7 +72,7 @@ internal sealed class SavedLoginStore(string path, Func<byte[], byte[]> protect,
     {
         lock (Sync)
         {
-            ConnectionSettings[] old;
+            Entry[] old;
             try { old = ReadProfiles(); }
             catch (IOException error) when (error.InnerException is CryptographicException or JsonException)
             {
@@ -59,16 +81,23 @@ internal sealed class SavedLoginStore(string path, Func<byte[], byte[]> protect,
             }
             var others = old.Where(s => !Matches(s, settings.Host, settings.Username, settings.Port) &&
                 (previousAddress == null || !Matches(s, previousAddress.Host, previousAddress.Username, previousAddress.Port))).ToArray();
-            var document = new Document(settings.Host, settings.Username, settings.Password, settings.Port, others);
-            byte[] plain = JsonSerializer.SerializeToUtf8Bytes(document, JsonDefaults.Options);
-            try
-            {
-                byte[] encrypted = protect(plain);
-                Checkpoint();
-                Write(path, encrypted);
-            }
-            finally { CryptographicOperations.ZeroMemory(plain); }
+            var source = previousAddress ?? settings;
+            var note = old.FirstOrDefault(s => Matches(s, source.Host, source.Username, source.Port))?.Note ?? "";
+            Persist(new(settings.Host, settings.Username, settings.Password, settings.Port, note), others);
         }
+    }
+
+    private void Persist(Entry current, Entry[] others)
+    {
+        var document = new Document(current.Host, current.Username, current.Password, current.Port, others, current.Note);
+        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(document, JsonDefaults.Options);
+        try
+        {
+            byte[] encrypted = protect(plain);
+            Checkpoint();
+            Write(path, encrypted);
+        }
+        finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
     internal void Checkpoint()
@@ -90,15 +119,15 @@ internal sealed class SavedLoginStore(string path, Func<byte[], byte[]> protect,
         }
     }
 
-    private ConnectionSettings[] Decode(byte[] encrypted)
+    private Entry[] Decode(byte[] encrypted)
     {
         byte[] plain = unprotect(encrypted);
         try
         {
             var document = JsonSerializer.Deserialize<Document>(plain, JsonDefaults.Options)
                 ?? throw new JsonException("已保存的登录信息不完整。");
-            ConnectionSettings[] profiles = [new(document.Host, document.Username, document.Password, document.Port),
-                                              .. document.Profiles ?? []];
+            Entry[] profiles = [new(document.Host, document.Username, document.Password, document.Port, document.Note),
+                                .. document.Profiles ?? []];
             if (profiles.Any(s => s == null || string.IsNullOrWhiteSpace(s.Host) ||
                 string.IsNullOrWhiteSpace(s.Username) || s.Password == null || s.Port is < 1 or > 65535))
                 throw new JsonException("已保存的登录信息不完整。");

@@ -5,7 +5,7 @@ import paramiko
 
 root=Path(__file__).resolve().parents[1]
 key=paramiko.RSAKey.generate(2048)
-state={'password':'fixture-old'}
+state={'password':'fixture-old','auth':0}
 gateway_key_id=hashlib.sha256(b'A'*43).hexdigest()
 class Files(paramiko.SFTPServerInterface):
  def stat(self,path):return paramiko.SFTPAttributes.from_stat(os.stat(path))
@@ -22,7 +22,10 @@ class Files(paramiko.SFTPServerInterface):
   except OSError as e:return paramiko.SFTPServer.convert_errno(e.errno)
 class Server(paramiko.ServerInterface):
  def __init__(self):self.listeners={}
- def check_auth_password(self,user,password):return paramiko.AUTH_SUCCESSFUL if user=='root' and password==state['password'] else paramiko.AUTH_FAILED
+ def check_auth_password(self,user,password):
+  if user!='root' or password!=state['password']:return paramiko.AUTH_FAILED
+  state['auth']+=1
+  return paramiko.AUTH_SUCCESSFUL
  def get_allowed_auths(self,user):return 'password'
  def check_channel_request(self,kind,channel):return paramiko.OPEN_SUCCEEDED
  def check_port_forward_request(self,address,port):
@@ -36,13 +39,21 @@ class Server(paramiko.ServerInterface):
   def reply():
    cmd=command.decode();parts=shlex.split(cmd);output='';status=0
    if cmd=='fixture.rotate':state['password']='fixture-new'
+   elif cmd=='fixture.auth':output=str(state['auth'])
+   elif cmd.startswith('test -r '):status=0 if Path(parts[-1]).is_file() else 1
+   elif parts and parts[-1]=='--codex-login-status':output='SC_RESULT:"signedOut"\n'
+   elif parts and parts[-1]=='--inspect':
+    output='SC_RESULT:'+json.dumps({'osId':'ubuntu','hostname':'fixture-'+str(channel.get_transport().sock.getsockname()[1]),'statuses':{}})+'\n'
    elif cmd=='fixture.fail-sftp':state['fail_upload']=True
    elif cmd=='cat /etc/os-release':output='ID=ubuntu\n'
    elif cmd.startswith('mktemp '):output=tempfile.mkdtemp(prefix='safe-code.',dir='/tmp')+'\n';remote_dirs.append(Path(output.strip()))
    elif '/proc/self/mountinfo' in cmd:output='mounted\n'
    elif parts and parts[-1]=='--gateway-stdin':
     with channel.makefile('r') as stream:request=json.loads(stream.read())
-    if request.get('action')=='ticket_endpoint' and request.get('keyId')==gateway_key_id and 'key' not in request:
+    primary=channel.get_transport().sock.getsockname()[1]==listener.getsockname()[1]
+    if request=={'action':'gateway_certificate'}:
+     output='SC_RESULT:'+json.dumps({'pin':('b' if primary else 'c')*64})+'\n'
+    elif primary and request.get('action')=='ticket_endpoint' and request.get('keyId')==gateway_key_id and 'key' not in request:
      output='SC_RESULT:'+json.dumps({'origin':'https://issuer.example.test','pin':'b'*64})+'\n'
     else:
      output='SC_ERROR:这把 Key 在当前 VPS 上不存在或已撤销。\n';status=1
@@ -66,17 +77,19 @@ with tempfile.TemporaryDirectory(prefix='safecode-credentials-') as directory:
   finally:
    for port in list(server.listeners):server.cancel_port_forward_request('127.0.0.1',port)
  channels=[]
- def serve():
+ def serve(listener):
   while not stop.is_set():
    try:sock,_=listener.accept()
    except OSError:return
    threading.Thread(target=connection,args=(sock,),daemon=True).start()
- threading.Thread(target=serve,daemon=True).start()
- config=Path(directory)/'fixture.json';config.write_text(json.dumps({'directory':directory,'port':listener.getsockname()[1],'key':base64.b64encode(key.asbytes()).decode()}))
+ second=socket.socket();second.bind(('127.0.0.1',0));second.listen()
+ for endpoint in (listener,second):threading.Thread(target=serve,args=(endpoint,),daemon=True).start()
+ config=Path(directory)/'fixture.json';config.write_text(json.dumps({'directory':directory,'port':listener.getsockname()[1],'second':second.getsockname()[1],'key':base64.b64encode(key.asbytes()).decode()}))
  try:
-  subprocess.run([str(root/'.local/dotnet/dotnet'),'run','--project',str(root/'tools/SafeCode.CredentialRecovery.Verify'),'--',str(config)],check=True,timeout=90)
+  dotnet=root/'.local/dotnet/dotnet'
+  subprocess.run([str(dotnet) if dotnet.is_file() else 'dotnet','run','--project',str(root/'tools/SafeCode.CredentialRecovery.Verify'),'--',str(config)],check=True,timeout=90)
  finally:
-  stop.set();listener.close()
+  stop.set();listener.close();second.close()
   for t in transports:t.close()
   import shutil
   for path in remote_dirs:shutil.rmtree(path)

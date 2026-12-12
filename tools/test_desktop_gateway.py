@@ -119,6 +119,45 @@ class Tests(unittest.TestCase):
         self.assertIn(g.history_signature([*guide['messages'], response], 'cloudcli'),
                       turn.steer_histories(prompt, turn.parts))
 
+    def test_steer_treats_the_legacy_rejection_as_final_but_never_resends_after_uncertain_delivery(self):
+        session = str(g.uuid.uuid4())
+        message_id = str(g.uuid.uuid4())
+        backend = g.CloudCliBackend(Path(self.temp.name), {
+            'apiKey': 'local-fixture', 'hostControl': None, 'models': [request()['model']],
+            'port': 3001, 'projectPath': self.temp.name,
+        })
+        self.addCleanup(backend.close)
+        namespace = backend.identity+':'+session
+        turn = g.ActiveCloudCliTurn('fixture-history')
+        turn.progress = SimpleNamespace(session=session)
+        observer = SimpleNamespace(started_at=100, finished=threading.Event())
+        native = Mock()
+        backend.web_socket = Mock(return_value=native)
+        backend.running_since = Mock(return_value=100)
+        native.recv.return_value = json.dumps({
+            'kind': 'protocol_error', 'code': 'UNKNOWN_MESSAGE_TYPE', 'sessionId': None,
+            'error': 'Unknown message type "chat.steer".',
+        })
+
+        with patch.object(g, 'cloudcli_websocket', return_value=(Mock(), OSError)):
+            with self.assertRaises(g.CloudCliError) as rejected:
+                backend.send_steer(turn, observer, namespace, message_id, 'Keep the active task')
+            self.assertEqual((rejected.exception.status, rejected.exception.route_reason),
+                             (400, 'cloudcli_steer_unsupported'))
+            self.assertNotIn(message_id, turn.steers)
+            self.assertIsNone(backend.replay_steer(namespace, message_id, request()['model'], False, None))
+            self.assertFalse(turn.stop_requested.is_set())
+
+            native.recv.side_effect = OSError('lost the acknowledgement')
+            with self.assertRaises(g.CloudCliError) as lost:
+                backend.send_steer(turn, observer, namespace, message_id, 'Keep the active task')
+            with self.assertRaises(g.CloudCliError) as retry:
+                backend.replay_steer(namespace, message_id, request()['model'], False, None)
+            self.assertEqual((lost.exception.status, lost.exception.route_reason),
+                             (400, 'cloudcli_steer_unconfirmed'))
+            self.assertEqual(str(lost.exception), str(retry.exception))
+            self.assertEqual(native.send.call_count, 2)
+
     def test_cli_spec_permissions_and_model(self):
         response=self.manager.run(request(output_config={'effort':'high'}))
         self.assertEqual(response['content'],[{'type':'text','text':'OK'}])

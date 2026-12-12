@@ -854,9 +854,6 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         let terms = key == nil ? snapshot["extra_key_notice"] as? String : nil
         let needsActivation = key == nil && terms == nil && snapshot["activation_required"] as? Bool == true
         let policySupported = snapshot["key_policy_supported"] as? Bool == true
-        let modelPicker = GatewayKeyModelPicker(selected: key?["allowed_models"] as? [String]) { [weak self] reply in
-            self?.manage("model_catalog", [:], reply)
-        }
         let projectPicker = GatewayKeyProjectPicker(saved: key?["project_bindings"] as? [[String: String]] ?? []) { [weak self] reply in
             self?.manage("project_catalog", [:], reply)
         }
@@ -871,8 +868,18 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         let expiryControls = row([never, expiry], spacing: 6)
         expiry.isHidden = never.state == .on
         let expiryToggle = GatewayKeyExpiryToggle(button: never, datePicker: expiry)
+        let codexSupported = snapshot["codex_policy_supported"] as? Bool == true
+        let codexGranted = key?["codex_access"] as? Bool == true
         let syncOptions = GatewayKeyDesktopPolicy(developer: key?["developer_mode"] as? Bool == true,
-                                                  raw: key?["raw_messages"] as? Bool == true)
+                                                  raw: key?["raw_messages"] as? Bool == true,
+                                                  codexAccess: codexSupported ? codexGranted : nil)
+        let modelPicker = GatewayKeyModelPicker(selected: key?["allowed_models"] as? [String]) { [weak self] reply in
+            var args: [String: Any] = [:]
+            if codexSupported && codexGranted && syncOptions.codex.state == .on, let id = key?["id"] as? String {
+                args["id"] = id
+            }
+            self?.manage("model_catalog", args, reply)
+        }
         modelPicker.button.isEnabled = policySupported
         never.isEnabled = policySupported
         var fields: [(String, NSView)] = [("备注",note),("限频（次 / 分）",rpm),("累计额度（美元）",budget),
@@ -901,6 +908,8 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             if desktopPolicySupported {
                 args["developer_mode"] = syncOptions.developer.state == .on
                 args["raw_messages"] = syncOptions.developer.state == .on && syncOptions.raw.state == .on
+                let allowCodex = syncOptions.developer.state == .on && syncOptions.codex.state == .on
+                if codexSupported && allowCodex != codexGranted { args["codex_access"] = allowCodex }
             }
             if policySupported {
                 let models = modelPicker.allowedModels
@@ -1095,9 +1104,10 @@ private final class GatewayKeyExpiryToggle: NSObject {
 private final class GatewayKeyDesktopPolicy: NSObject {
     let developer = NSButton(checkboxWithTitle: "开发者模式（自用建议打开）", target: nil, action: nil)
     let raw = NSButton(checkboxWithTitle: "跳过网关附加提示词（不建议打开）", target: nil, action: nil)
+    let codex = NSButton(checkboxWithTitle: "允许此 Key 使用本机 Codex", target: nil, action: nil)
     let controls = NSStackView()
 
-    init(developer enabled: Bool, raw passthrough: Bool) {
+    init(developer enabled: Bool, raw passthrough: Bool, codexAccess: Bool?) {
         super.init()
         controls.orientation = .vertical
         controls.alignment = .leading
@@ -1105,6 +1115,11 @@ private final class GatewayKeyDesktopPolicy: NSObject {
         controls.detachesHiddenViews = false
         controls.addArrangedSubview(developer)
         controls.addArrangedSubview(raw)
+        if let codexAccess {
+            controls.addArrangedSubview(codex)
+            codex.state = enabled && codexAccess ? .on : .off
+            codex.toolTip = "此旧版网关仅支持一把自用 Key。请先在该服务器的 CloudCLI 登录 Codex，模型权限仍然生效。"
+        }
         developer.state = enabled ? .on : .off
         raw.state = passthrough ? .on : .off
         developer.toolTip = "经 SafeCode 打开桌面 Code 时，从 CloudCLI 同步网页历史。"
@@ -1117,6 +1132,8 @@ private final class GatewayKeyDesktopPolicy: NSObject {
     @objc private func update() {
         raw.isHidden = developer.state != .on
         if raw.isHidden { raw.state = .off }
+        codex.isHidden = developer.state != .on
+        if codex.isHidden { codex.state = .off }
     }
 }
 
@@ -1196,6 +1213,7 @@ private final class GatewayKeyModelPicker: NSObject {
     }
 
     @objc private func open() {
+        catalog = []
         changeMode()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
     }
@@ -1229,13 +1247,14 @@ private final class GatewayKeyModelPicker: NSObject {
             guard self.allowedModels != nil else { return }
             switch result {
             case .success(let value):
-                self.catalog = (value as? [String: [[String: String]]])?["models"] ?? []
-                self.status.stringValue = self.catalog.isEmpty ? "CloudCLI 当前没有返回可用模型。" : ""
+                let result = value as? [String: Any]
+                self.catalog = result?["models"] as? [[String: String]] ?? []
+                self.status.stringValue = result?["codex_notice"] as? String ?? (self.catalog.isEmpty ? "CloudCLI 当前没有返回可用模型。" : "")
             case .failure(let error):
                 self.status.stringValue = "无法读取模型。" + userErrorText(error.localizedDescription)
             }
-            self.status.isHidden = !self.catalog.isEmpty
-            self.retry.isHidden = !self.catalog.isEmpty
+            self.status.isHidden = self.status.stringValue.isEmpty
+            self.retry.isHidden = self.status.isHidden
             self.status.toolTip = self.status.stringValue
             self.renderChoices()
         }

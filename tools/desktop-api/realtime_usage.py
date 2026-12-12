@@ -1,4 +1,4 @@
-"""Observe usage reported by a locally hosted CloudCLI Claude session."""
+"""Observe usage reported by a locally hosted CloudCLI session."""
 
 from contextlib import closing
 from datetime import datetime
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import threading
 
 from pricing import TOKEN_FIELDS
@@ -18,6 +19,74 @@ def unmetered_usage(summary, covered):
     remainder = {field: max(0, summary.get(field, 0) - covered.get(field, 0)) for field in USAGE_FIELDS}
     remainder['one_hour_cache_writes'] = min(remainder['one_hour_cache_writes'], remainder['cache_creation_input_tokens'])
     return remainder
+
+
+def codex_turn_usage(home, native, model, dispatch_ms, reported):
+    """Read only the identified Codex turn. CloudCLI omits cache counts from token_budget."""
+    if (not isinstance(native, str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', native)
+            or dispatch_ms is None):
+        return None
+    try:
+        root = home.resolve() / '.codex/sessions'
+        paths = list(root.glob('*/*/*/rollout-*-' + native + '.jsonl'))
+        if len(paths) != 1 or paths[0].resolve() != paths[0]:
+            return None
+        with os.fdopen(os.open(paths[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                return None
+            # Large tool results can span megabytes. Never sum an incomplete tail.
+            limit = 8 * 1024 * 1024
+            stream.seek(max(0, info.st_size - limit))
+            tail = stream.read(limit)
+        return _codex_counts(tail, model, dispatch_ms, reported)
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        return None
+
+
+def _codex_counts(tail, model, dispatch_ms, reported):
+    turn = context = totals = None
+    calls = []
+    for line in tail.splitlines():
+        if not any(tag in line for tag in (b'"task_started"', b'"turn_context"', b'"token_count"', b'"task_complete"')):
+            continue
+        row = json.loads(line)
+        if row['type'] not in ('event_msg', 'turn_context'):
+            continue
+        if datetime.fromisoformat(row['timestamp']).timestamp() * 1000 < dispatch_ms:
+            continue
+        payload = row['payload']
+        if row['type'] == 'turn_context':
+            if turn and payload.get('turn_id') == turn:
+                context = payload.get('model')
+            continue
+        kind = payload.get('type')
+        if kind == 'task_started':
+            if turn:
+                return None
+            turn = payload['turn_id']
+        elif turn and kind == 'token_count' and payload.get('info'):
+            data = payload['info']
+            total = data['total_token_usage']
+            current = total['input_tokens'], total['output_tokens']
+            if current == totals:  # Rate-limit notifications can repeat the last sample.
+                continue
+            last = data['last_token_usage']
+            raw, output = last['input_tokens'], last['output_tokens']
+            read, write = last['cached_input_tokens'], last.get('cache_write_input_tokens', 0)
+            if (any(type(n) is not int or not 0 <= n <= 100_000_000 for n in (raw, output, read, write))
+                    or any(type(n) is not int or n < 0 for n in current)
+                    or read + write > raw or raw > current[0] or output > current[1]
+                    or (totals and (totals[0]+raw, totals[1]+output) != current)):
+                return None
+            # Reasoning tokens are already included in output_tokens.
+            calls.append((raw-read-write, output, read, write))
+            totals = current
+        elif turn and kind == 'task_complete' and payload.get('turn_id') == turn:
+            if calls and context == model and (not any(reported) or totals == reported):
+                return totals, calls
+            return None
+    return None
 
 
 class RealtimeUsage:

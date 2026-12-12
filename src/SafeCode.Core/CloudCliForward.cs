@@ -32,12 +32,12 @@ public sealed partial class SshSession
         return tunnel.OpenAsync(ct);
     }
 
-    private void CloseCloudCliForward()
+    private void CloseCloudCliForward(bool permanently = true)
     {
         CloudCliForward? tunnel;
         lock (cloudCliForwardGate)
         {
-            cloudCliForwardClosed = true;
+            if (permanently) cloudCliForwardClosed = true;
             tunnel = cloudCliForward;
             cloudCliForward = null;
         }

@@ -172,7 +172,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .32); }
 .form-note { margin: 0; padding: 9px 12px; border-radius: 8px; background: #f6f6f6; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
 .key-policy-detail { display: block; margin-top: 4px; white-space: nowrap; }
 #model-picker { display: grid; gap: 8px; }
-.model-options { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; max-height: 196px; padding: 2px; overflow: auto; scrollbar-width: thin; }
+.model-options { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; max-height: 228px; padding: 2px; overflow: auto; scrollbar-width: thin; }
 .model-options::-webkit-scrollbar { display: block; width: 8px; }
 .model-options:empty { display: none; }
 .model-options label { display: flex; align-items: flex-start; gap: 9px; padding: 9px 10px; border: 1px solid #e3e3e3; border-radius: 8px; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; cursor: pointer; transition: border-color .15s, background-color .15s; }
@@ -188,7 +188,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .32); }
 .dialog-content .option-card:has(input:checked) { border-color: #b5d3c3; background: #f6faf7; }
 .option-card input { margin-top: 2px !important; }
 .option-card small { display: block; margin-top: 3px; }
-#raw-messages-field { margin-left: 26px; }
+#raw-messages-field, #codex-access-field { margin-left: 26px; }
 #project-settings { border: 1px solid #e3e3e3; border-radius: 8px; }
 #project-settings > summary { padding: 10px 12px; font-size: 13px; font-weight: 500; cursor: pointer; }
 #project-settings[open] > summary { border-bottom: 1px solid #eeeeee; }
@@ -295,6 +295,8 @@ dialog::backdrop { background: rgba(0, 0, 0, .32); }
   .model-layout { flex-wrap: wrap; }
 }
 
+.gateway-plans { display: flex; gap: 6px; flex-wrap: wrap; max-width: 100%; margin-inline-start: auto; }
+.gateway-plans .gateway-quota { margin-inline-start: 0; }
 .gateway-quota {
   display: inline-flex; align-items: center; flex-wrap: wrap; max-width: 100%; margin-inline-start: auto;
   min-height: 32px; padding-inline-end: 5px; border: 1px solid var(--line); border-radius: 7px;

@@ -84,7 +84,7 @@
           <button type="button" class="mode-button active" id="deployment-mode" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6.5h10M10 12h10M10 17.5h10"/><path d="m3.8 6.4 1.4 1.4 2.6-2.6M3.8 11.9l1.4 1.4 2.6-2.6M3.8 17.4l1.4 1.4 2.6-2.6"/></svg><span class="nav-label">部署模式</span><span class="nav-badge" data-deploy-progress hidden></span></button>
           <button type="button" class="mode-button" id="maintenance-mode" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.6"/></svg><span class="nav-label">维护模式</span></button>
         </div>
-        <button type="button" class="text-button" id="desktop-key-workspace" hidden>API Key 接入</button>
+        <button type="button" class="text-button" id="desktop-key-workspace" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="16.5" r="4.25"/><path d="m10.5 13.5 10-10M15 9l3 3m0-6 2.5 2.5"/></svg><span>API Key 接入</span></button>
       </nav>
       <div class="connected-header">
         <section class="connection-card" aria-labelledby="server-card-title">
@@ -120,27 +120,45 @@
       <div class="deployment-panel page" id="deployment-panel">
         <div class="deployment-heading page-header"><h2>配置开发环境</h2><span></span></div>
         <div class="page-scroll"><div class="steps" id="steps"></div></div>
-        <div class="deploy-footer"><div class="deploy-summary"><progress id="deployment-progress" max="7" value="0" aria-label="部署完成进度"></progress><span id="overall-status" role="status">0 / 7 已完成</span><p id="overall-detail">请先分别打开前两项「自定义」并保存设置。</p><p id="reboot-required" role="status" hidden>系统更新已安装，需要重启服务器。</p></div><div class="batch-actions"><button class="text-button" id="cancel-selection" hidden>取消</button><button class="primary" id="deploy-all" disabled>一键部署</button></div></div>
+        <div class="deploy-footer"><div class="deploy-summary"><progress id="deployment-progress" max="8" value="0" aria-label="部署完成进度"></progress><span id="overall-status" role="status">0 / 8 已完成</span><p id="overall-detail">请先分别打开前两项「自定义」并保存设置。</p><p id="reboot-required" role="status" hidden>系统更新已安装，需要重启服务器。</p></div><div class="batch-actions"><button class="text-button" id="cancel-selection" hidden>取消</button><button class="primary" id="deploy-all" disabled>一键部署</button></div></div>
       </div>
       <section class="maintenance-panel page" id="maintenance-panel" hidden>
         <div class="page-scroll">
           <div class="maintenance-cards unified-maintenance-cards">
             <h3 class="group-title">远程访问</h3>
-            <article class="maintenance-card desktop-card">
-              <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M12 16.5V20M8 20h8"/></svg></span>
-              <h3>远程桌面</h3><p>打开并连接服务器桌面</p>
-              <div class="desktop-card-actions">
-                <button type="button" id="desktop-card" class="text-button card-cta"><span>打开桌面</span></button>
-                <button type="button" id="desktop-credentials" class="text-button" hidden>查看链接凭据</button>
-                <button type="button" id="desktop-resolution" class="text-button">分辨率设置</button>
+            <article class="advanced-card maintenance-card desktop-card">
+              <div class="advanced-copy"><span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M12 16.5V20M8 20h8"/></svg></span><div><h3>远程桌面</h3><p>打开并连接服务器桌面</p></div></div>
+              <div class="advanced-actions">
+                <button type="button" id="desktop-card" class="deploy-button card-cta"><span>打开桌面</span></button>
+                <button type="button" id="desktop-credentials" class="deploy-button" hidden>查看链接凭据</button>
+                <button type="button" id="desktop-resolution" class="deploy-button">分辨率设置</button>
               </div>
             </article>
-            <button class="maintenance-card" id="terminal-card"><span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7.5 9.5 2.5 2.5-2.5 2.5M12.5 14.5h4"/></svg></span><h3>SSH 终端</h3><p>打开终端并连接服务器</p><span class="card-cta">连接终端</span></button>
-            <button class="maintenance-card" id="account-card"><span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg></span><h3>工作账户</h3><p>查看用户名与密码</p><span class="card-cta">查看账户</span></button>
+            <article class="advanced-card maintenance-card terminal-card">
+              <div class="advanced-copy"><span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7.5 9.5 2.5 2.5-2.5 2.5M12.5 14.5h4"/></svg></span><div><h3>SSH 终端</h3><p>打开终端并连接服务器</p></div></div>
+              <div class="advanced-actions">
+                <button type="button" id="terminal-card" class="deploy-button card-cta"><span>连接终端</span></button>
+              </div>
+            </article>
+            <article class="advanced-card maintenance-card account-card">
+              <div class="advanced-copy"><span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg></span><div><h3>工作账户</h3><p>查看用户名与密码</p></div></div>
+              <div class="advanced-actions">
+                <button type="button" id="account-card" class="deploy-button card-cta"><span>查看账户</span></button>
+              </div>
+            </article>
             <h3 class="group-title">服务器服务</h3>
             <article class="advanced-card cloud-card"><div class="advanced-copy"><span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 13l-2 2 2 2m6-4 2 2-2 2"/></svg></span><div><div class="card-title-row"><h3>CloudCLI 网页界面</h3><span id="cloud-state" class="status-badge">未安装</span></div><p>在浏览器中使用 Claude Code。</p></div></div><div class="advanced-actions"><button class="deploy-button" id="install-cloud">安装</button><button type="button" class="deploy-button" id="cloud-login" disabled>查询密码</button><button class="deploy-button" id="open-cloud" disabled>打开</button><button class="deploy-button" id="open-cloud-remote" disabled>其它设备打开</button></div></article>
             <article class="advanced-card mount-card"><div class="advanced-copy"><span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7V5.5A1.5 1.5 0 0 1 4.5 4h4.3l2 2.5h8.7A1.5 1.5 0 0 1 21 8v10.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5Z"/><path d="M9 13.5h6m-3-3v6"/></svg></span><div><div class="card-title-row"><h3>目录挂载</h3><span id="mount-state" class="status-badge">未安装</span></div><p id="mount-summary">将本机目录挂载到服务器，支持多组目录。</p></div></div><div class="advanced-actions"><button class="deploy-button" id="install-mount">安装</button><button class="deploy-button" id="mount-settings">设置</button></div></article>
             <article class="advanced-card ip-card"><div class="advanced-copy"><span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7.5h15m-4-4 4 4-4 4M20 16.5H5m4-4-4 4 4 4"/></svg></span><div><div class="card-title-row"><h3>出入口 IP</h3><span id="ip-policy-state" class="status-badge">未锁定</span></div><p id="ip-policy-summary">入口用于接入，住宅 IP 用于出站。</p></div></div><div class="advanced-actions"><button class="deploy-button" id="change-ips">更换IP</button><button class="deploy-button" id="socks-experimental">开发模式</button></div></article>
+            <article class="advanced-card codex-login-card">
+              <div class="advanced-copy">
+                <span class="card-icon is-logo" aria-hidden="true"><img class="client-logo" src="../assets/codex-client.webp" alt="" width="20" height="20"></span>
+                <div><div class="card-title-row"><h3>Codex CLI 登录</h3><span id="codex-login-state" class="status-badge">未检测</span></div>
+                  <p id="codex-login-summary">为服务器上的 Codex CLI 登录 ChatGPT 账号。</p>
+                </div>
+              </div>
+              <div class="advanced-actions"><button type="button" class="deploy-button" id="codex-login" disabled>登录</button></div>
+            </article>
             <h3 class="group-title">本机接入</h3>
             <article class="advanced-card host-control-card"><div class="advanced-copy"><span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="3.5" width="18" height="12.5" rx="2"/><path d="M8 20.5h8M12 16v4.5M7.5 8l2.5 2-2.5 2m4.5 0h4"/></svg></span><div><div class="card-title-row"><h3>本机远程控制</h3><span id="host-state" class="status-badge">未启用</span></div><p id="host-summary">让服务器上的 AI 连接本机命令行，操作本机文件和程序。</p></div></div><div class="host-card-actions"><button class="deploy-button" id="host-manage" disabled>设置</button></div></article>
             <article class="advanced-card claude-desktop-card"><div class="advanced-copy"><span class="card-icon is-logo" aria-hidden="true"><img class="client-logo" src="../assets/claude-client.png" alt="" width="20" height="20"></span><div><div class="client-card-heading card-title-row"><h3>Claude Desktop 接入</h3></div><p>使用 Safe Code API Key 连接服务器上的 Claude。</p></div></div><div class="bridge-card-actions"><button type="button" class="deploy-button" id="desktop-key-settings" hidden>API Key 接入</button><button class="deploy-button" id="claude-desktop-manage" disabled>网关设置</button></div></article>
@@ -250,6 +268,23 @@
 </dialog>
 <dialog id="localization-dialog" class="config-dialog" aria-labelledby="localization-title"><header class="titlebar"><span class="app-name" id="localization-title">本土化设置</span><button class="close" id="close-localization" aria-label="关闭本土化设置"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></button></header><form id="localization-form" class="config-body"><h2>选择服务器的所在地</h2><p class="config-description">所在地决定部署使用的时区和系统语言。</p><label for="locale-region">所在地<select id="locale-region" required><option value="" disabled selected>请选择所在地</option><option value="jp">日本</option><option value="us_ny">美国 · 纽约</option><option value="us_la">美国 · 洛杉矶</option><option value="sg">新加坡</option><option value="gb">英国</option><option value="de">德国</option><option value="de_fra">德国 · 法兰克福</option><option value="kr">韩国</option></select></label><div class="locale-preview"><div><span>时区</span><strong id="locale-timezone"></strong></div><div><span>系统语言</span><strong id="locale-language"></strong></div><div><span>Locale</span><strong id="locale-code"></strong></div></div><div class="config-footer"><span id="locale-hint" role="status">请先选择所在地。</span><button class="primary" type="submit" disabled>保存设置</button></div></form></dialog>
 <dialog id="bridge-dialog" class="config-dialog bridge-dialog" aria-labelledby="bridge-title"><header class="titlebar"><span class="app-name" id="bridge-title">本地 Codex 接入</span><button type="button" class="close" id="bridge-close" aria-label="关闭 Codex 接入设置">×</button></header><form id="bridge-form" class="config-body"><div class="dialog-summary"><div class="dialog-summary-head"><h2>用熟悉的 Codex 界面，与 Claude 工作</h2><span id="bridge-dialog-state" class="status-badge">未启动</span></div><p class="config-description">通过 SSH 调用当前服务器上的 Claude Code。需要先在服务器完成 Claude 登录；本机需要 Codex，可使用 CC Switch 添加供应商。使用期间保持 Safe Code 运行。</p></div><div class="bridge-fields"><label>Claude 模型<input id="bridge-model" value="sonnet" required maxlength="80" placeholder="sonnet / opus / haiku 或完整模型标识"></label><label>本机端口<input id="bridge-port" type="number" min="1024" max="65535" value="18797" required></label></div><p class="config-description">模型名称不代表账户已有权限，实际可用性需以 Claude 账户及真实请求为准。</p><label class="bridge-check"><input type="checkbox" id="bridge-write"><span>允许修改当前 Codex 项目<small>按 Codex 现有审批设置执行；不勾选时，项目仅供读取。默认严格模式不开放本机命令行和浏览器工具。</small></span></label><label class="bridge-check"><input type="checkbox" id="bridge-consent"><span>我已阅读第三方适配器警告，同意通过 VPS 使用 Claude<small>随包提供的第三方适配组件未数字签名。聊天、附件和允许共享的项目内容会交给 VPS 与 Claude 处理，消耗你自己的 Claude 额度。文本会尝试脱敏；图片/PDF 仍需自行检查。</small></span></label><div id="bridge-config-area" hidden><div class="bridge-connect-info"><span>本机接口</span><code id="bridge-url"></code></div><div class="bridge-config-buttons"><button type="button" class="deploy-button" id="bridge-copy-config">复制供应商配置</button><button type="button" class="deploy-button" id="bridge-copy-key">复制本机密钥</button></div><p class="config-description">CC Switch 中选择 Codex，新增供应商，填写上述接口及本机密钥，再粘贴配置。由你按需切换，不自动覆盖现有供应商。密钥只用于本机适配器，勿截图或发给他人。</p><textarea id="bridge-config" readonly aria-label="Codex 供应商配置" spellcheck="false"></textarea></div><p id="bridge-progress" role="status" aria-live="polite"></p><div class="config-footer"><span class="bridge-credit">特别鸣谢：亚撒西の空白 · 第三方许可证随完整测试包保留</span><button class="deploy-button" type="button" id="bridge-stop" hidden>停止适配器</button><button class="primary" type="submit" id="bridge-start" disabled>部署并启动</button></div></form></dialog>
+<dialog id="codex-login-dialog" class="config-dialog" aria-labelledby="codex-login-title">
+  <header class="titlebar"><span class="app-name" id="codex-login-title">Codex CLI 登录</span>
+    <button type="button" class="close" id="codex-login-close" aria-label="关闭"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></button>
+  </header>
+  <div class="config-body">
+    <div id="codex-login-instructions" hidden>
+      <p class="config-description">复制链接，在本机或 VPS 的浏览器中打开。登录 ChatGPT 后，授权<span id="codex-login-host">当前服务器</span>上的 Codex CLI 使用你的账号。</p>
+      <textarea id="codex-login-url" aria-label="OpenAI 授权链接" readonly spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+      <p class="dialog-hint">请勿分享链接。授权期间请保持此窗口打开，并保持 SSH 连接。</p>
+    </div>
+    <p id="codex-login-status" role="status" aria-live="polite"></p>
+    <div class="config-footer">
+      <button type="button" class="deploy-button" id="codex-login-cancel">取消</button>
+      <button type="button" class="primary" id="codex-login-copy" disabled>复制链接</button>
+    </div>
+  </div>
+</dialog>
 <dialog id="claude-desktop-dialog" class="config-dialog claude-desktop-dialog" aria-labelledby="claude-desktop-title">
   <header class="titlebar"><span class="app-name" id="claude-desktop-title">Safe Code API · 公网网关</span><button type="button" class="close" id="claude-desktop-close" aria-label="关闭公网网关设置">×</button></header>
   <form class="config-body" id="safe-code-api-form">

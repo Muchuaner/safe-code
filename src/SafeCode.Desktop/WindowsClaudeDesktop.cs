@@ -204,6 +204,7 @@ internal static class WindowsClaudeDesktop
         try
         {
             var desktop = apps.Where(p => IsDesktopProcess(p, self.SessionId, registration, exe)).ToArray();
+            access.UseNativeUltracode = packaged;
             long readySince = await access.PrepareLaunchAsync(ct,syncHistory:desktop.Length == 0);
             if (reopen && desktop.Length != 0)
             {
@@ -219,6 +220,19 @@ internal static class WindowsClaudeDesktop
             else if (desktop.Any(app => !app.HasExited && new DateTimeOffset(app.StartTime).ToUnixTimeMilliseconds() < readySince))
                 throw new InvalidOperationException("Claude Desktop 在本次网关启用前就已运行。请从系统托盘完全退出，再点击打开以载入当前配置。");
 
+            if (!packaged && exe != null && desktop.All(app => app.HasExited))
+            {
+                try
+                {
+                    WindowsClaudeEffortMenu.PrepareLoose(Path.Combine(Path.GetDirectoryName(exe)!, "resources"),
+                        FileVersionInfo.GetVersionInfo(exe).ProductVersion, access.HasNativeUltraPair);
+                }
+                catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+                {
+                    // A locked or updated installation keeps the two working model routes.
+                    Trace.TraceInformation("Claude Desktop 菜单资源不可写或版本已变，已保留原模型菜单。");
+                }
+            }
             if (packaged)
             {
                 var type = Type.GetTypeFromCLSID(new Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C"), true)!;

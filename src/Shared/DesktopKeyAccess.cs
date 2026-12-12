@@ -121,6 +121,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             if(force)Interlocked.Exchange(ref lastForcedMessageCheck,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         }
         internal bool CanRenewDevice => device != null;
+        internal volatile DesktopMenu Menu = new(new Dictionary<string,string>(),null);
         internal volatile bool GatewayConnected;
         private long lastForcedMessageCheck;
         internal Task CheckMessageAsync(CancellationToken ct)
@@ -129,6 +130,31 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             return CheckDeviceAsync(age<0 || age>=45000,ct);
         }
     }
+    // Publish the picker metadata and hidden routes together, scoped to one authenticated relay.
+    internal sealed record DesktopMenu(IReadOnlyDictionary<string,string> UltraRoutes,byte[]? Discovery)
+    {
+        internal static DesktopMenu Prepare(JsonArray models,bool nativeUltracode)
+        {
+            var routes=CodexEffortMenu.PrepareNativeModels(models,nativeUltracode);
+            if(!models.Any(m=>CodexEffortMenu.IsGptRoute((string)m!["name"]!)))return new(routes,null);
+
+            // Desktop takes labels and effort limits from inferenceModels but looks up the
+            // subtitle in discovery by exact Desktop ID. Omit it for Claude's native copy.
+            var data=new JsonArray();
+            foreach(var model in models)
+            {
+                var id=(string)model!["name"]!;
+                var row=new JsonObject { ["id"]=id,["type"]="model",["display_name"]=(string?)model["labelOverride"]??id };
+                if(CodexEffortMenu.IsGptRoute(id))row["description"]="SafecodeAPI";
+                data.Add(row);
+            }
+            return new(routes,JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                data,has_more=false,first_id=(string)data[0]!["id"]!,last_id=(string)data[^1]!["id"]!
+            }));
+        }
+    }
+
     internal sealed record ConnectionState(long? StartedAt,bool GatewayConnected,bool MissingWebAccount);
     internal ConnectionState ConnectionStatus
     {
@@ -148,7 +174,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     internal bool Configured=>File.Exists(StatePath);
     internal const string ManagementLoginRequired = "请通过「服务器模式」登录签发当前 Key 的服务器，再回到 API 接入打开网关管理。";
 
-    internal async Task RequireManagementGatewayAsync(SshSession target, CancellationToken ct)
+    internal sealed record ManagementTarget(SshSession Session, Func<bool> IsCurrent);
+    internal async Task<ManagementTarget> RequireManagementGatewayAsync(SshSession workspace, WorkspaceSessions sessions, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(28));
@@ -162,10 +189,13 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
         finally { gate.Release(); }
 
+        var target = await sessions.FindIssuerAsync(workspace, ticket.Pin, timeout.Token);
         await target.RequirePublicGatewayAsync(timeout.Token);
         await target.RequireIssuedGatewayKeyAsync(ticket, timeout.Token);
-        if (!ReferenceEquals(active, Volatile.Read(ref relay)))
+        bool IsCurrent() => ReferenceEquals(active, Volatile.Read(ref relay)) && target.IsConnected;
+        if (!IsCurrent())
             throw new InvalidOperationException("API Key 接入已变更，请重新打开网关管理。");
+        return new(target, IsCurrent);
     }
 
     internal async Task<KeyBalance> ReadBalanceAsync(CancellationToken ct)
@@ -335,6 +365,11 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         int result=GetPackagesByPackageFamily(family,ref count,IntPtr.Zero,ref length,IntPtr.Zero);
         return result==122 && count>0;
     }
+
+    // macOS and Windows MSIX share the native Code switch. On Windows the
+    // launcher resolves coexisting installations before refreshing the catalog.
+    internal bool UseNativeUltracode { get; set; } = OperatingSystem.IsMacOS() ||
+        (OperatingSystem.IsWindows() && WindowsPackageFamilies.Any(IsPackageInstalled));
     // Certificate pinning authenticates the gateway directly; proxy CONNECT tunnels only add a failure point.
     internal static SocketsHttpHandler RemoteHandler(Ticket t)
     {
@@ -504,12 +539,27 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             await RelayError(ctx,401,"authentication_error","local_auth_invalid",message);
             return;
         }
+        // Keep ?catalog=web live for Key checks and refreshes. Native discovery only
+        // decorates the list already verified for this Key, without another VPS request.
+        if(path=="/v1/models" && !ctx.Request.Query.ContainsKey("catalog") && connection.Menu.Discovery is {} discovery)
+        {
+            ctx.Response.ContentType="application/json";
+            ctx.Response.Headers.CacheControl="no-store";
+            await ctx.Response.Body.WriteAsync(discovery,ctx.RequestAborted);
+            return;
+        }
         Guid? desktopSession = null;
         string? selected = null;
+        string? ultraModel = null;
         if (path == "/v1/messages" && Guid.TryParse(ctx.Request.Headers["x-claude-code-session-id"].ToString(),out var session))
         {
             desktopSession=session;
-            try { selected=await sessionModes.ReadForSendAsync(session,ctx.RequestAborted); }
+            try
+            {
+                var selection=await sessionModes.ReadForSendAsync(session,ctx.RequestAborted);
+                selected=selection?.Mode;
+                ultraModel=selection?.UltracodeModel;
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
             {
                 await RelayError(ctx,409,"invalid_request_error","session_mode_unavailable",
@@ -531,22 +581,32 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             ? new DesktopPlanReview(sessionModes,planSession,dataDirectory)
             : null;
         if (planReview != null) req.Headers.Add("X-SafeCode-Plan-Review","1");
+        Stream outbound=ctx.Request.Body;
         if(ctx.Request.Method=="POST")
         {
             var length=ctx.Request.ContentLength;
             if(length>MaxMessagesRequest){ctx.Response.StatusCode=413;return;}
-            if (connection.CanRenewDevice && length != null)
-                ctx.Request.EnableBuffering(bufferThreshold:256*1024, bufferLimit:MaxMessagesRequest);
-            if(length==null)
+            if (ultraModel != null && connection.Menu.UltraRoutes.TryGetValue(ultraModel,out var route))
             {
-                // The gateway requires a length. Spill a chunked request to
-                // disk when it includes sizable conversation history.
-                ctx.Request.EnableBuffering(bufferThreshold:64*1024);
-                await ctx.Request.Body.CopyToAsync(Stream.Null,ctx.RequestAborted);
-                length=ctx.Request.Body.Length;
-                ctx.Request.Body.Position=0;
+                outbound=await CodexEffortMenu.RouteAsync(ctx.Request.Body,(int)(length??0),ultraModel,route,ctx.RequestAborted);
+                length=outbound.Length;
             }
-            req.Content=new StreamContent(ctx.Request.Body);
+            else
+            {
+                if (connection.CanRenewDevice && length != null)
+                    ctx.Request.EnableBuffering(bufferThreshold:256*1024, bufferLimit:MaxMessagesRequest);
+                if(length==null)
+                {
+                    // The gateway requires a length. Spill a chunked request to
+                    // disk when it includes sizable conversation history.
+                    ctx.Request.EnableBuffering(bufferThreshold:64*1024);
+                    await ctx.Request.Body.CopyToAsync(Stream.Null,ctx.RequestAborted);
+                    length=ctx.Request.Body.Length;
+                    ctx.Request.Body.Position=0;
+                }
+                outbound=ctx.Request.Body;
+            }
+            req.Content=new StreamContent(outbound);
             req.Content.Headers.ContentLength=length;
             req.Content.Headers.ContentType=new MediaTypeHeaderValue("application/json");
         }
@@ -590,7 +650,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             // A non-streaming turn sends headers only after the provider finishes.
             using var headerWait=CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             if(path!="/v1/messages")headerWait.CancelAfter(TimeSpan.FromMinutes(11));
-            using var res=await SendWithDeviceRecoveryAsync(client,req,connection,ctx.Request.Body,headerWait.Token);
+            using var res=await SendWithDeviceRecoveryAsync(client,req,connection,outbound,headerWait.Token);
             if (scopedMode && res.StatusCode == HttpStatusCode.NotFound &&
                 (await GatewayErrorDetailsAsync(res,ctx.RequestAborted)) is { Code: "unknown_endpoint" } or { Message: "Unknown endpoint" or "找不到请求的接口。" })
             {
@@ -1021,7 +1081,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             { Timeout = TimeSpan.FromSeconds(12), MaxResponseContentBufferSize = 8192 };
         using var body = new StringContent(JsonSerializer.Serialize(new { code }), Encoding.UTF8, "application/json");
-        using var response = await http.PostAsync("https://safecode.tommukan.dpdns.org/trial/v1/redeem",body,ct);
+        using var response = await http.PostAsync("https://safecode.dpdns.org/trial/v1/redeem",body,ct);
         if (!response.IsSuccessStatusCode)
             throw new InvalidOperationException("试用凭证已失效或服务暂不可用，请回官网重新打开。");
         using var result = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
@@ -1097,7 +1157,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             ["inferenceGatewayAuthScheme"]=PolicyValue.FromString("bearer"),
             ["inferenceCredentialKind"]=PolicyValue.FromString("static"),
             ["inferenceModels"]=PolicyValue.FromString((profile["inferenceModels"] as JsonArray??throw new IOException("Claude 配置缺少模型列表。")).ToJsonString()),
-            ["modelDiscoveryEnabled"]=PolicyValue.FromDWord(0),
+            ["modelDiscoveryEnabled"]=PolicyValue.FromDWord((bool?)profile["modelDiscoveryEnabled"]==true?1:0),
             ["autoModeEnabled"]=PolicyValue.FromDWord(1),
             ["inferenceGatewayAutoModeServerChecks"]=PolicyValue.FromDWord(0),
             ["codeDefaultPermissionMode"]=PolicyValue.FromString("auto"),
@@ -1326,6 +1386,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         settings["env"]!.AsObject()["CLAUDE_CODE_AUTO_MODE_MODEL"]=classifier;
     }
 
+    internal bool HasNativeUltraPair { get; private set; }
+
     internal async Task<long> PrepareLaunchAsync(CancellationToken ct,bool syncHistory=false)
     {
         await gate.WaitAsync(ct);
@@ -1341,7 +1403,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             var organization=DeviceHistoryOrganization(library,source);
             var profile=PrepareProfile(library,saved.Profile,saved.Port,saved.Local,organization);
             await relay.Connection.CheckDeviceAsync(true,ct);
-            var (models,classifier,missingWebAccount)=await ReadLaunchCatalogAsync(saved.Port,saved.Local,ct);
+            var (models,classifier,missingWebAccount,historyFallback)=await ReadLaunchCatalogAsync(saved.Port,saved.Local,ct);
             relay.MissingWebAccount=missingWebAccount;
             saved=UpdateModelCatalog(saved,profile,models,classifier);
             if(syncHistory)
@@ -1352,7 +1414,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 if(saved.Device!=null)
                     await DesktopWebHistory.SyncFollowupsAsync(relay.Client,userData,
                         organization,time.Token);
-                var fallback=ProfileText(profile["inferenceModels"]![0]!.AsObject(),"name")!;
+                var fallback=historyFallback??ProfileText(profile["inferenceModels"]![0]!.AsObject(),"name")!;
                 await DesktopWebHistory.SyncAsync(relay.Client,userData,dataDirectory,organization,fallback,time.Token,unprotect,source);
             }
             if(OperatingSystem.IsWindows())
@@ -1361,6 +1423,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     throw new InvalidOperationException("Windows 网关策略已变更，请重新启用 SafeCode 接入。");
                 WindowsLaunchPermissions().Enable();
             }
+            HasNativeUltraPair=relay.Connection.Menu.UltraRoutes.Count > 0 || CodexEffortMenu.Offered(models);
             return relay.StartedAt;
         }
         catch(Exception error)when(IsProfileAccessError(error)){throw ProfileError(error);}
@@ -1370,7 +1433,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     internal static async Task<JsonArray> CheckLaunchRouteAsync(int port,string bearer,CancellationToken ct)
         =>(await ReadLaunchCatalogAsync(port,bearer,ct)).Models;
 
-    private static async Task<(JsonArray Models,string? Classifier,bool MissingWebAccount)> ReadLaunchCatalogAsync(int port,string bearer,CancellationToken ct)
+    private static async Task<WebCatalog> ReadLaunchCatalogAsync(int port,string bearer,CancellationToken ct)
     {
         using var client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false})
             {Timeout=TimeSpan.FromSeconds(45),MaxResponseContentBufferSize=1024*1024};
@@ -1496,7 +1559,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             phase=KeyEnablePhase.ModelCatalog;
             using var client=Remote(t);using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
-            var (models,classifier,missingWebAccount)=await FetchModelCatalogAsync(client,timeout.Token);
+            var (models,classifier,missingWebAccount,_)=await FetchModelCatalogAsync(client,timeout.Token);
             if(checkDevice)
             {
                 phase=KeyEnablePhase.DeviceCapability;
@@ -1556,10 +1619,11 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             {
                 var s=new Saved(t,local,next.Port,profileId,wasApplied?previous!.Previous:applied,
                     (wasApplied?previous!.Hybrid:meta["hybridPointer"])?.DeepClone(),wasApplied?previous!.CreatedMeta:originalMeta==null,Device:device);
+                next.Connection.Menu=DesktopMenu.Prepare(models,UseNativeUltracode);
                 var profile=new JsonObject{["inferenceProvider"]="gateway",["inferenceGatewayBaseUrl"]="http://127.0.0.1:"+next.Port,
                     ["inferenceGatewayAuthScheme"]="bearer",["inferenceCredentialKind"]="static",["inferenceGatewayApiKey"]=local,
                     ["deploymentMode"]="3p",["disableDeploymentModeChooser"]=true,["deploymentDisplayName"]="SafeCode",
-                    ["inferenceModels"]=models,["modelDiscoveryEnabled"]=false,["autoModeEnabled"]=true,
+                    ["inferenceModels"]=models,["modelDiscoveryEnabled"]=next.Connection.Menu.Discovery!=null,["autoModeEnabled"]=true,
                     ["codeDefaultPermissionMode"]="auto",["inferenceGatewayAutoModeServerChecks"]=false,["chatTabEnabled"]=true};
                 ApplyHistoryOrganization(profile,historyOrganization);
                 if(classifier!=null)SetClassifier(profile,classifier);
@@ -1636,7 +1700,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             using var client=Remote(saved.Remote);
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
-            var (models,classifier,missingWebAccount)=await FetchModelCatalogAsync(client,timeout.Token);
+            var (models,classifier,missingWebAccount,_)=await FetchModelCatalogAsync(client,timeout.Token);
             relay.MissingWebAccount=missingWebAccount;
 
             var profile=PrepareProfile(Library(saved),saved.Profile,saved.Port,saved.Local);
@@ -1650,12 +1714,20 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     private Saved UpdateModelCatalog(Saved saved,JsonObject profile,JsonArray models,string? classifier)
     {
         var previous=profile.DeepClone();
+        var connection=relay!.Connection;
+        var menu=DesktopMenu.Prepare(models,UseNativeUltracode);
         profile["inferenceModels"]=models;
+        profile["modelDiscoveryEnabled"]=menu.Discovery!=null;
         profile.Remove("autoModeClassifierModel");
         if(classifier!=null)SetClassifier(profile,classifier);
         else if(profile["claudeCodeSettings"]?["env"] is JsonObject env)
             env.Remove("CLAUDE_CODE_AUTO_MODE_MODEL");
-        if(JsonNode.DeepEquals(previous,profile))return saved;
+        if(JsonNode.DeepEquals(previous,profile))
+        {
+            // A hidden Ultra route can change even when the visible rows match.
+            connection.Menu=menu;
+            return saved;
+        }
         var path=Path.Combine(Library(saved),saved.Profile+".json");
         var original=File.ReadAllBytes(path);
         if(!JsonNode.DeepEquals(previous,JsonNode.Parse(original)))
@@ -1674,6 +1746,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             WriteProfileFile(path,JsonSerializer.SerializeToUtf8Bytes(profile));
             profileWritten=true;
             if(undoPolicy!=null)Save(saved);
+            connection.Menu=menu;
             return saved;
         }
         catch
@@ -1684,16 +1757,15 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
     }
 
-    private static (JsonArray Models,string? Classifier,bool MissingWebAccount) ReadWebCatalog(JsonNode? body)
+    private static WebCatalog ReadWebCatalog(JsonNode? body)
     {
         if(body is not JsonObject root || root["data"] is not JsonArray rows)throw new JsonException();
-        var (models,classifier)=ReadModelCatalog(rows);
         bool missing=root["cloudcliWebAccountConfigured"] is JsonValue value &&
             value.TryGetValue<bool>(out bool configured) && !configured;
-        return (models,classifier,missing);
+        return ReadModelCatalog(rows) with { MissingWebAccount=missing };
     }
 
-    private static async Task<(JsonArray Models,string? Classifier,bool MissingWebAccount)> FetchModelCatalogAsync(HttpClient client,CancellationToken ct)
+    private static async Task<WebCatalog> FetchModelCatalogAsync(HttpClient client,CancellationToken ct)
     {
         using var response=await VerifyRemoteAsync(client,ct);
         if(!response.IsSuccessStatusCode)
@@ -1754,17 +1826,36 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     }
 
     private static readonly Regex ModelId=new(@"\A[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}(?:\[1m\])?\z");
+    private static readonly Regex PinnedClaudeId=new(@"\Aclaude-(fable|sonnet|opus|haiku)-[0-9]+(?:[.-][0-9]+)*(?:\[1m\])?\z");
     private static readonly string[] EffortDescending=["max","xhigh","high","medium","low"];
-    internal static (JsonArray Models,string? Classifier) ReadModelCatalog(JsonArray catalog)
+    internal sealed record WebCatalog(JsonArray Models,string? Classifier,bool MissingWebAccount,string? HistoryFallback);
+    internal static WebCatalog ReadModelCatalog(JsonArray catalog)
     {
-        var models=new JsonArray();string? classifier=null;
+        // Check this Key's selectable IDs, never the global catalog or translated labels.
+        // Alias-only Keys must retain their original choices, including 1M and Opus Plan.
+        var pinned=new HashSet<string>(StringComparer.Ordinal);
+        foreach(var row in catalog)
+            if((string?)row?["id"] is {} id && ModelId.IsMatch(id) &&
+               (bool?)row?["auto_mode_classifier"]!=true && PinnedClaudeId.Match(id) is {Success:true} match)
+                pinned.Add(match.Groups[1].Value);
+
+        var models=new JsonArray();string? classifier=null,historyFallback=null;
         foreach(var m in catalog)
         {
             string? id=(string?)m?["id"];if(id==null||!ModelId.IsMatch(id))continue;
             if((bool?)m?["auto_mode_classifier"]==true){classifier=id;continue;}
-            string label=(string?)m?["display_name"]??id;
+            var family=id switch { "opus[1m]" or "opusplan"=>"opus", "sonnet[1m]"=>"sonnet", _=>id };
             string? alias=(string?)m?["desktop_model_id"];
-            var entry=new JsonObject{["name"]=alias!=null&&ModelId.IsMatch(alias)?alias:id,["labelOverride"]=label};
+            var name=alias!=null&&ModelId.IsMatch(alias)?alias:id;
+            // Desktop rejects the two CloudCLI automatic selectors as model IDs.
+            // Keep the old first route for imports with no recorded model.
+            if(pinned.Contains(family) || (pinned.Count>0 && id is ("default" or "best") && name=="safecode-cloudcli-"+id))
+            {
+                if(models.Count==0)historyFallback??=name;
+                continue;
+            }
+            string label=(string?)m?["display_name"]??id;
+            var entry=new JsonObject{["name"]=name,["labelOverride"]=label};
             foreach(var (src,dst) in new[]{("supports_1m","supports1m"),("prefer_1m","prefer1m"),("anthropic_family_tier","anthropicFamilyTier"),("is_family_default","isFamilyDefault"),("behaves_as","behavesAs")})
                 if(m?[src] is {} value)entry[dst]=value.DeepClone();
             if(m?["supported_effort_levels"] is JsonArray levels &&
@@ -1782,7 +1873,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             }
         }
         if(models.Count==0)throw new IOException("远端 CLI 未提供可用模型。");
-        return (models,classifier);
+        return new(models,classifier,false,historyFallback);
     }
 
     private static bool IsProfileAccessError(Exception error)=>error is UnauthorizedAccessException or SecurityException or DirectoryNotFoundException or FileNotFoundException;

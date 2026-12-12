@@ -2,7 +2,27 @@
 
 ## 网关架构约束
 
-API Key 接入的唯一模型调用链路是 **SafeCode 网关 → CloudCLI → Claude Code**。由 CloudCLI 启动 Claude Code。CloudCLI 使用独立发布的上游版本，网关安全改动由 SafeCode 的请求处理、设备授权和部署配置实现。CloudCLI 不可用时，网关直接返回错误。
+API Key 请求统一经过 **SafeCode 网关 → CloudCLI**。CloudCLI 默认启动 Claude Code，允许 GPT 的普通 Key 和开发者 Key 均可选择 Codex。CloudCLI 使用独立发布的上游版本，网关安全改动由 SafeCode 的请求处理、设备授权和部署配置实现。CloudCLI 不可用时，网关直接返回错误。
+
+### 可选的 Codex 接入
+
+从 rev120 起，完成 CloudCLI 网页账户配置和 Codex 登录后，网关按 CloudCLI 与 Codex 账户可见模型的交集，将 GPT 以 `safecode-codex-gpt-*` 的名称列入模型管理。「全部模型」包含可用的 GPT，指定范围的 Key 只能使用勾选的模型，包括对应的 Ultra 档。升级前若有仅供 Claude 使用的 Key，请先限制模型范围。原有指定列表保持不变。开发者模式、历史同步、项目绑定和跳过附加提示词仍单独控制。旧版独占绑定不再决定 GPT 权限。
+
+桌面端通过 `desktop_model_id` 使用 `safecode-claude-desktop/<版本及变体>` 路由，菜单显示 GPT 的原名。网关将路由还原为 Codex 模型 ID 后再检查权限和记录用量。此适配依赖桌面端的网关兼容行为，更新后应复核实际菜单。
+
+从 rev122 起，网关按 [OpenAI API 官方标准价](https://developers.openai.com/api/docs/pricing?latest-pricing-expanded=true)估算 GPT 用量，纳入 Key 累计费用和余额。普通档和 Ultra 共用同一模型价格。这里的费用用于网关额度管理，实际订阅或 API 账单以服务商为准。
+
+网关按 Codex 记录区分普通输入、缓存读取、缓存写入和输出，推理 Token 已包含在输出中。缓存写入缺少时长时按 30 分钟估算。对支持长上下文加价的已定价 GPT，单次模型请求输入超过 272,000 Token 时，整次请求的输入和缓存按两倍、输出按 1.5 倍计算。缺少可核对的单次明细时使用 CloudCLI 提供的本轮用量估算，无法区分的缓存会按普通输入计算。
+
+**升级前请核对有额度限制的 Key。** 升级时自动按已保存的分类总量和基础标准价补算原先未计价的 GPT 用量。旧版缺少缓存明细，补算可能偏高，也不会从多轮总数推断单次长上下文。补算可能用完余额。重启不会重复计费，未知型号保留未计价标记。
+
+Safe Code 根据当前 Key 的模型目录，将支持 Ultra 的 GPT 合并为一个模型选项。切换 Key 或刷新目录时重新核对权限。Claude 模型沿用原有 Ultracode 功能。
+
+Mac 和 Windows 商店版共用 Code 的「思考深度 → Ultracode」开关。选中支持 Ultra 的 GPT 后，打开开关即使用 Ultra，关闭后按菜单勾选的普通档位发送。「最高」仍对应 max。切换时桌面端保留原模型 ID，Safe Code 仅在请求模型、会话模型和当前 Key 授权同时匹配时使用 Ultra 路由。无可用 Ultra 路由时按原档位发送。客户端直接启动已安装的 Claude Desktop，不修改应用文件或签名。此功能依赖桌面端保存的会话设置，更新后应复核。
+
+Windows 独立安装版仍在匹配的 Claude Desktop 18.35363.2 松散资源上适配「思考深度」菜单，直接选择 Ultra。客户端核对发布者和菜单资源摘要，未匹配时保留网关原有的模型选项。
+
+使用 GPT 时新建 Code 会话，同一 Codex 会话内可切换 GPT 模型。Claude 与 Codex 各自保存原生上下文。Codex 支持自动和手动模式，执行受原生工作区沙箱及按需审批限制。Claude 专用权限模式、账户额度尾注和单价不适用于 GPT。
 
 旧后端的 `DESKTOP_LAUNCHER`、`Channel`、`Conversation` 及 `Manager` 中的直启分支都标记为**待删除**。禁止恢复、扩展或将它们用作兼容回退。网关内直接启动 CLI 的模型目录和订阅用量探测也待迁移并删除。
 
@@ -35,7 +55,7 @@ Claude Desktop 的系统提示、客户端工具定义、模型输出预算、�
 | 生成图片和文件的预览、下载 | **部分接通。** 文本输出可见，二进制结果提示在 CloudCLI 查看 |
 | 停止生成与断线恢复 | Desktop 断线后，任务在原 CloudCLI 会话继续，重发同一请求可取回已完成结果。Desktop 发来带原轮次停止标记的新消息时，网关只取消已验证的原任务。也可在 CloudCLI 原会话直接停止。等待选择框或计划确认时，用界面里的拒绝或跳过操作 |
 | 编辑已发送消息后重发 | **已接通。** 同一 Desktop 会话可通过已验证的 CloudCLI 消息锚点回到编辑位置。启用后记录的新消息可映射锚点。远端历史发生变化时会提示冲突 |
-| 从已有回复创建分支 | 能定位原会话和分叉位置时，网关等待 CloudCLI 建立独立分支，然后发送新消息。原对话可以继续。刚同步的网页历史缺少桌面父会话记录时，分支使用桌面上可见的历史 |
+| 从已有回复创建分支 | 回退编辑产生新桌面会话时，网关先核对原会话的设备配对，再由 CloudCLI 创建分支。历史核对通过后，新分支沿用原配对，原对话可以继续。同一个桌面分支重试时复用已返回的分支编号。若创建请求超时且未收到编号，请先在 CloudCLI 核对结果。刚同步的网页历史缺少桌面父会话记录时，分支使用桌面上可见的历史 |
 | 侧问和侧聊 | 单次侧问使用主对话的可见文字，网关通过禁用工具的临时会话作答，按 Key 计量，完成后清理。提供独立侧聊面板的 Desktop 会从主会话创建分支。侧聊能引用分支点之前的内容并继续对话，关闭面板后可回到原会话续聊 |
 | 运行中插话 | 能与当前运行轮次核对上的插话通过 CloudCLI 的 `chat.steer` 送入原任务。已提交的同一条引导可取回原结果 |
 | Token 用量、上下文窗口和预先分词 | **部分接通。** 已展示运行后用量及上下文窗口。公开网关对 `/v1/messages/count_tokens` 探测返回 HTTP 404 |
@@ -54,7 +74,7 @@ Claude Desktop 的系统提示、客户端工具定义、模型输出预算、�
 | Claude Code 斜杠命令、Skills、MCP 和项目记忆文件 | CloudCLI 运行时按 VPS 的项目和用户配置使用。Desktop 自己的菜单、插件和账号记忆各有配置 |
 | 浏览器会话、语音转写和朗读 | CloudCLI 自带界面提供，取决于已启用的运行时与服务 |
 | 通知、Web Push、Webhook 和用户偏好 | CloudCLI 管理。Desktop 收到的是当前对话的流式事件 |
-| Cursor、Codex、OpenCode、多端界面、CloudCLI 插件和可选 TaskMaster | CloudCLI 功能。SafeCode 的 Claude Desktop 接入使用 Claude Code 提供方 |
+| Cursor、OpenCode、多端界面、CloudCLI 插件和可选 TaskMaster | CloudCLI 功能。SafeCode 的 Claude Desktop 接入默认使用 Claude Code，按 Key 的模型范围提供 Codex |
 | 账户登录、凭据、实例配置和 CLI 更新 | 由 CloudCLI 管理。Claude 官方账号的跨设备历史与账号偏好仍由 Claude 账户服务管理 |
 
 桌面会话使用 CloudCLI 已认证的聊天接口。手动模式沿用原生工具审批规则，接受编辑模式允许工作目录内符合规则的编辑，`dontAsk` 会拒绝原本需要弹窗确认的操作。Auto 继续使用 Claude Code 的原生安全检查。桌面端和网关都需要更新才能传递只有本机知道的模式选择。遇到版本过旧或无法确认选择时，客户端会给出提示。SafeCode 利用 CloudCLI 的已认证控制通道提交选择、计划确认及停止指令。审批需要和同一轮里的待处理请求匹配，附件保存在 CloudCLI 的上传目录。
@@ -73,9 +93,11 @@ Desktop 选项卡可显示最多四个问题。MCP 表单使用最多三个字�
 
 ## 准备
 
-需要 VPS 上的 CloudCLI 1.37.7 或 1.37.8。Mac 通过 SafeCode 已启用的「本机远程控制」连接到同一台 VPS。Mac 需有可用的 `/usr/bin/python3`，且 macOS 已允许该 SSH 登录账户访问所选目录。CloudCLI 用的是工作用户配置的 Claude 认证。面向用户的服务使用 Claude Console API Key 或支持的云提供商认证。[Anthropic 认证说明](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+当前客户端将 VPS 上由 Safe Code 管理的 CloudCLI 更新到 1.37.13，保留更高版本和自行安装的服务。Mac 通过 SafeCode 已启用的「本机远程控制」连接到同一台 VPS。Mac 需有可用的 `/usr/bin/python3`，且 macOS 已允许该 SSH 登录账户访问所选目录。CloudCLI 用的是工作用户配置的 Claude 认证。面向用户的服务使用 Claude Console API Key 或支持的云提供商认证。[Anthropic 认证说明](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
 
-更新 VPS 网关时，把本仓库 `tools/desktop-api/` 下的安装脚本及其 Python 文件，与 `src/SafeCode.Core/Remote/` 下的 `desktop_gateway.py`、`codex_bridge.zip` 放到同一目录。已有固定工作站配置的网关，使用 [网关安装脚本](../tools/desktop-api/install.sh) 保持监听地址为 `127.0.0.1`，继续使用原 HTTPS 入口或 SSH 通道。新部署的公网直连网关可通过 Safe Code 的「公网网关」安装和授权。自动创建账户的网关使用 CloudCLI 的标准工具审批。
+在客户端使用「更新网关」可以同时更新已部署的标准管理网页。如果旧客户端已经更新网关但遗漏了网页，升级客户端后仍可用同一个入口补齐。完成后再检查网关和管理页的版本。客户端不会为未部署管理页的服务器创建站点。
+
+手动部署 API 程序时，把本仓库 `tools/desktop-api/` 下的安装脚本及其 Python 文件，与 `src/SafeCode.Core/Remote/` 下的 `desktop_gateway.py`、`codex_bridge.zip` 放到同一目录。已有固定工作站配置的网关，使用 [网关安装脚本](../tools/desktop-api/install.sh) 保持监听地址为 `127.0.0.1`，继续使用原 HTTPS 入口或 SSH 通道。新部署的公网直连网关可通过 Safe Code 的「公网网关」安装和授权。自动创建账户的网关使用 CloudCLI 的标准工具审批。
 
 在 Mac 启用「本机远程控制」，然后用 CloudCLI 服务的 Linux 工作账户运行配置工具。以下目录是公开示例，替换为目标 Mac 上的目录：
 

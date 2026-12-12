@@ -36,7 +36,7 @@ def check(browser, name, chosen):
         page.add_init_script(BRIDGE)
         page.goto(ORIGIN + "/gateway.html" + chosen)
         page.wait_for_function("window.directories?.length === 1")
-        selector = page.locator("#gateway-selector")
+        selector = page.locator(".mg-list input:checked")
         initial = selector.input_value()
         page.evaluate("directories.shift()({error:'目录暂不可用', status:503})")
         page.evaluate("refreshDirectory()")
@@ -46,7 +46,7 @@ def check(browser, name, chosen):
                      "children":[{"id":REMOTE, "name":"远端测试", "online":True, "scope":"manage"}]}
         page.evaluate("value => directories.shift()({value})", directory)
         expect(selector).to_have_value(name)
-        expect(selector.locator("option:checked")).to_contain_text({
+        expect(selector.locator("..")).to_contain_text({
             REMOTE:"远端测试", "local":"本机网关", "all":"全部网关"}[name])
         if name == "all":
             expect(page.locator('.gateway-primary-actions')).to_be_hidden()
@@ -59,7 +59,7 @@ def check(browser, name, chosen):
             page.evaluate("value => directories.pop()({value})", {**directory, "children":[]})
             page.evaluate("value => directories.shift()({value})", directory)
             expect(selector).to_have_value(name)
-            expect(selector.locator("option:checked")).to_contain_text("授权已失效")
+            expect(selector.locator("..")).to_contain_text("授权已失效")
         if name == "all":
             expect(page.locator(".mg-panel")).to_contain_text("远端测试")
     finally:
@@ -79,6 +79,7 @@ def check_switching(browser):
         page.add_init_script("""
           window.jobs = [];
           window.chrome = {webview: {postMessage({id,args}) {
+            if (args.action === 'list') document.documentElement.dataset.lastList = args.gateway_target + '/' + args.details;
             jobs.push({...args, answer: result => safeCodeNativeResponse({id,result})});
           }}};
           window.answerList = (target,note,details) => {
@@ -89,11 +90,22 @@ def check_switching(browser):
         page.goto(ORIGIN + "/gateway.html")
         page.evaluate("d => jobs.find(j=>j.action==='multi.list').answer({value:d})", directory)
         token = page.evaluate("performance.timeOrigin")
-        select, rows = page.locator('#gateway-selector'), page.locator('#key-rows')
-        select.select_option(REMOTE)
-        page.wait_for_function("jobs.some(j=>j.gateway_target==='1'.repeat(32) && j.details===false)")
-        select.select_option(other)
-        page.wait_for_function("jobs.some(j=>j.gateway_target==='2'.repeat(32) && j.details===false)")
+        select, rows = page.locator('.mg-list input:checked'), page.locator('#key-rows')
+        expect(page.locator('#gateway-selector, .overview-heading select')).to_have_count(0)
+        page.locator('.mg-gear').click()
+        expect(page.locator('.mg-switch')).to_be_visible()
+        page.locator('[data-next=create]').first.click()
+        expect(page.locator('#activation-tip')).to_have_text('请联系管理员获得激活码')
+        page.locator('[data-step=create] [data-next=home]').click()
+        page.keyboard.press('Escape')
+        def switch(target):
+            page.locator('.mg-gear').click()
+            page.locator(f'.mg-list input[value="{target}"]').click()
+            expect(page.locator('.mg-dialog')).to_be_hidden()
+        switch(REMOTE)
+        expect(page.locator("html")).to_have_attribute("data-last-list", REMOTE + "/false")
+        switch(other)
+        expect(page.locator("html")).to_have_attribute("data-last-list", other + "/false")
         page.evaluate("answerList('2'.repeat(32),'乙的密钥',false)")
         expect(rows).to_contain_text("乙的密钥")
         page.evaluate("answerList('1'.repeat(32),'迟到的甲',false);answerList(undefined,'迟到的主网关',true)")
@@ -102,10 +114,10 @@ def check_switching(browser):
         assert page.evaluate("performance.timeOrigin") == token
         assert page.evaluate("jobs.filter(j=>j.action==='multi.list').length") == 1
         page.locator('[data-view=requests]').click()
-        page.wait_for_function("jobs.some(j=>j.gateway_target==='2'.repeat(32) && j.details===true)")
+        expect(page.locator("html")).to_have_attribute("data-last-list", other + "/true")
         page.evaluate("answerList('2'.repeat(32),'乙的密钥',true)")
         expect(page.locator('#request-empty')).to_contain_text("暂无")
-        select.select_option(summary)
+        switch(summary)
         expect(page.locator('.mg-panel')).to_contain_text('只读')
         expect(page.locator('.gateway-primary-actions')).to_be_hidden()
         assert not page.evaluate("jobs.some(j=>j.gateway_target==='3'.repeat(32))")

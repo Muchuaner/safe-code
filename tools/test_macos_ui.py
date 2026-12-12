@@ -154,7 +154,7 @@ with sync_playwright() as p:
   expect(update).to_be_hidden()
   expect(newbie.locator('#claude-desktop-manage')).to_have_text('网关设置')
   if 'gatewayRevision:26' in gateway_state:
-   assert newbie.evaluate("calls.filter(m=>m.op==='safeCodeApi.repair').map(m=>m.args)")==[{'accepted':True,'reinstallCloudCLI':False}]
+   assert newbie.evaluate("calls.filter(m=>m.op==='safeCodeApi.repair').map(m=>m.args)")==[{'accepted':True,'reinstallCloudCLI':False,'updateManagedCloudCLI':True}]
    assert not newbie.evaluate("calls.some(m=>['safeCodeApi.install','safeCodeApi.enablePublic'].includes(m.op))")
   elif not needs_key:
    assert newbie.evaluate("calls.filter(message=>message.op==='safeCodeApi.install').map(message=>message.args)")==[{'accepted':True}]

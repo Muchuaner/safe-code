@@ -27,9 +27,9 @@ import uuid
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from claude_usage import PLUGIN_SOURCE, PluginUsageUnavailable, plugin_subscription
-from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, gateway_error_text, load_cloudcli_config, binding_directory
-from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
+from claude_usage import codex_subscription, PLUGIN_SOURCE, PluginUsageUnavailable, plugin_subscription
+from desktop_gateway import codex_account_models, agent_metadata, CLOUDCLI_SESSION_ID, CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, gateway_error_text, load_cloudcli_config, binding_directory
+from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH, codex_model, canonical_gateway_model,
                              DESKTOP_PERMISSION_MODES, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
                            paired_device, listed_devices, pairing_lock, read_json, device_service_problem)
@@ -38,12 +38,12 @@ from gateway_directory import (DIRECTORY, ISSUE_ADMIN_TIMEOUT, REMOTE_FIELDS, Di
                                installed_directory, is_remote_issue)
 from pricing import usage_price
 from prompt_review import PromptBlocked, PromptReviewer
-from realtime_usage import RealtimeUsage, USAGE_FIELDS, unmetered_usage
+from realtime_usage import codex_turn_usage, RealtimeUsage, USAGE_FIELDS, unmetered_usage
 
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 107
+GATEWAY_REVISION = 123
 REPLY_SUBSCRIPTION_WAIT = 1.5
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
@@ -65,6 +65,25 @@ class PublicManager(Manager):
         super().__init__(folder, config, require_cloudcli=require_cloudcli, review_prompt=review_prompt)
         self.lock = threading.RLock()
         self.accounting = threading.local()
+
+    def read_codex_usage(self, session, model, dispatch_ms, reported):
+        if not CLOUDCLI_SESSION_ID.fullmatch(session) or not (Path.home()/'.codex/sessions').is_dir():
+            return None
+        try:
+            if self.cloudcli.agent_capabilities().get('sessionStatus') is not True:
+                return None
+            row = agent_metadata(self.cloudcli.config, 'sessions/'+session)
+        except CloudCliError:
+            return None
+        if row.get('sessionId') != session or row.get('provider') != 'codex':
+            return None
+        snapshot = codex_turn_usage(Path.home(), row.get('providerSessionId'),
+                                    model.removeprefix('safecode-codex-'), dispatch_ms, reported)
+        if snapshot:
+            totals, calls = snapshot
+            self.accounting.codex_calls = calls
+            return totals, dict(zip(TOKEN_FIELDS, map(sum, zip(*calls))))
+        return None
 
     def capture(self, turn_id):
         touched = getattr(self.accounting,'before',None)
@@ -249,10 +268,16 @@ class PublicHandler(Handler):
             balance = self.server.registry.balance(self.digest)
             if balance is None:
                 return self.device_error(401, '请提供有效的 SafeCode Key。')
-            if self.headers.get('X-SafeCode-Refresh-Subscription') == '1':
-                balance['subscription'] = self.server.refresh_subscription(minimum_interval=15)
+            try:
+                policy = self.server.registry.model_policy(self.digest)
+            except GatewayError:
+                return self.device_error(401, '请提供有效的 SafeCode Key。')
+            refresh = self.headers.get('X-SafeCode-Refresh-Subscription') == '1'
+            if policy and all(map(codex_model, policy)):
+                balance['subscription'] = (self.server.refresh_codex_subscription(minimum_interval=15)
+                                           if refresh else self.server.codex_subscription)
             else:
-                balance['subscription'] = self.server.subscription
+                balance['subscription'] = self.server.refresh_subscription(minimum_interval=15) if refresh else self.server.subscription
             return self.reply(200, balance)
         if self.path.partition('?')[0] == '/v1/cloudcli/models':
             self.path = self.path.replace('/v1/cloudcli/', '/v1/', 1)
@@ -425,7 +450,10 @@ class PublicHandler(Handler):
         if not report or not self.digest:
             return report
         stage = report['stage']
-        if status == 503:
+        steer_reason = getattr(self, 'route_conflict', None)
+        if steer_reason in ('cloudcli_steer_unsupported', 'cloudcli_steer_unconfirmed', 'cloudcli_steer_connection'):
+            reason = steer_reason
+        elif status == 503:
             reason = self.device_failure or report['errorType']
         elif status == 409 and stage == 'session_route':
             reasons = ('question_closing', 'session_unmatched', 'previous_unconfirmed',
@@ -631,7 +659,10 @@ class PublicHandler(Handler):
         return self.device_error(503, CLOUDCLI_REQUIRED, 'cloudcli_not_configured')
 
     def check_model(self, model):
+        model = canonical_gateway_model(model)
         allowed = self.server.registry.model_policy(self.digest)
+        if codex_model(model) and not self.server.codex_allowed(self.digest):
+            raise CloudCliError('此 API Key 的模型权限不包含 GPT，请联系网关管理员。', 403)
         if allowed is not None and model not in allowed:
             raise CloudCliError('此 API Key 没有使用该模型的权限。', 403)
 
@@ -649,7 +680,7 @@ class PublicHandler(Handler):
             if not options.get('session_header'):
                 raise GatewayError('切换权限模式时需要提供桌面会话 ID。', 400)
             options['permission_mode'] = self.desktop_permission
-        requested = data.get('model')
+        requested = canonical_gateway_model(data.get('model'))
         model = requested if isinstance(requested, str) and CLOUDCLI_MODEL_ID.fullmatch(requested) else 'unknown'
         enqueued = time.monotonic()
         started = None
@@ -657,6 +688,10 @@ class PublicHandler(Handler):
         diagnostic(stage='gateway_queue')
         try:
             stream = options.get('stream')
+            if codex_model(model):
+                self.check_model(model)
+                if getattr(self, 'desktop_permission', None) == 'cowork':
+                    raise CloudCliError('请在 Claude Desktop 的 Code 中新建对话并选择 GPT 模型。', 400)
             if self.server.registry.balance_exhausted(self.digest):
                 raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
             manager = self.server.account(self.digest, self.platform, self.device, create=False)
@@ -683,6 +718,7 @@ class PublicHandler(Handler):
                 manager.accounting.model = model
                 manager.accounting.finished = None
                 manager.accounting.live_usage = []
+                manager.accounting.codex_calls = None
                 try:
                     try:
                         encoded = self.headers.get('X-SafeCode-Desktop-User','')
@@ -722,7 +758,7 @@ class PublicHandler(Handler):
                     record['model'] = getattr(manager.accounting, 'model', model)
                     self.server.registry.record(self.digest, record['model'],
                                                 record['outcome'] not in ('success', 'limited'), usage, request=record,
-                                                metered_tokens=metered_tokens)
+                                                metered_tokens=metered_tokens, codex_calls=manager.accounting.codex_calls)
         except PromptBlocked as error:
             record.update(outcome='blocked', status=200)
             return self.blocked_message(requested, str(error))
@@ -772,8 +808,19 @@ class PublicServer(ThreadingHTTPServer):
             self.subscription = self.subscription_snapshot(json.loads(self.subscription_path.read_text()))
         except (OSError, ValueError):
             pass
-        self.registry = KeyRegistry(root)
+        self.codex_usage_lock = threading.Lock()
+        self.last_codex_check = float('-inf')
+        self.codex_subscription = {}
+        self.codex_subscription_path = root/'codex-subscription-snapshot.json'
+        try:
+            self.codex_subscription = self.subscription_snapshot(json.loads(self.codex_subscription_path.read_text()))
+        except (OSError, ValueError):
+            pass
+        self.registry = KeyRegistry(root, legacy_codex_key=self.config.get('codexAdminKeyId'))
         self.catalog_backend = None
+        self.codex_sync_worker = None
+        self.next_codex_sync = 0
+        self.codex_sync_stop = threading.Event()
         self.registry.prune_requests()
         self.next_log_cleanup = time.monotonic() + 3600
         try:
@@ -793,6 +840,8 @@ class PublicServer(ThreadingHTTPServer):
         self.directory = GatewayDirectory(root, self.manage, lambda: self.public_enabled)
 
     def server_close(self):
+        if hasattr(self, 'codex_sync_stop'):
+            self.codex_sync_stop.set()
         if hasattr(self, 'directory'):
             self.directory.stop.set()
         super().server_close()
@@ -821,6 +870,13 @@ class PublicServer(ThreadingHTTPServer):
     def service_actions(self):
         # A closed Desktop can leave a CLI waiting for a tool result indefinitely.
         now = time.monotonic()
+        if (self.config.get('cloudcli') and now >= self.next_codex_sync
+                and not self.codex_sync_stop.is_set()
+                and (not self.codex_sync_worker or not self.codex_sync_worker.is_alive())):
+            self.next_codex_sync = now + 900
+            if self.public_enabled and self.config['cloudcli'].get('desktopQuestions'):
+                self.codex_sync_worker = threading.Thread(target=self.sync_codex, daemon=True)
+                self.codex_sync_worker.start()
         if now >= self.next_log_cleanup:
             self.next_log_cleanup = now + 3600
             try:
@@ -842,6 +898,24 @@ class PublicServer(ThreadingHTTPServer):
                         abandoned.append(chat)
         for chat in abandoned:
             chat.close()
+
+    def sync_codex(self):
+        # The CloudCLI account supplies the catalog. Each request separately
+        # checks the current Key policy, including on resumed and Ultra routes.
+        def permitted(_model):
+            return (not self.codex_sync_stop.is_set() and self.public_enabled
+                    and bool((self.config.get('cloudcli') or {}).get('desktopQuestions')))
+        try:
+            if permitted(None):
+                self.cloudcli_management_backend().sync_codex_catalog(permitted)
+        except (GatewayError, OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, TypeError,
+                AttributeError, KeyError, RecursionError):
+            # No response bodies, upstream credentials or command lines in the journal.
+            logging.warning('Codex 模型目录同步失败，已保留原配置。请检查 CLI 登录和 CloudCLI 连接，稍后将自动重试。')
+
+    def codex_allowed(self, digest):
+        return (isinstance(digest, str) and KEY_ID.fullmatch(digest) is not None
+                and self.registry.codex_allowed(digest))
 
     def account(self, digest, platform, device=None, *, create=True):
         identity = digest+'-'+platform+('-'+device['id'] if device else '')
@@ -878,6 +952,8 @@ class PublicServer(ThreadingHTTPServer):
                     m.cloudcli.requires_budget_abort = lambda: self.registry.admission_balance(digest)[0]
                     m.cloudcli.project_bindings = lambda: self.registry.project_bindings(digest)
                     m.cloudcli.desktop_policy = lambda: self.registry.desktop_policy(digest)
+                    # Managers survive edits. Check the current model policy for discovery and every dispatch.
+                    m.cloudcli.codex_access = lambda: self.codex_allowed(digest)
                     if device and device.get('workspace_machine'):
                         m.cloudcli.desktop_key = digest
                         m.cloudcli.desktop_key_note = lambda: self.registry.key_note(digest)
@@ -960,6 +1036,49 @@ class PublicServer(ThreadingHTTPServer):
         finally:
             self.usage_lock.release()
 
+    def read_codex_subscription(self):
+        return codex_subscription(self.cloudcli_management_backend().web_request)
+
+    def refresh_codex_subscription(self, *, minimum_interval=0):
+        if not self.codex_usage_lock.acquire(blocking=False):
+            return {**self.codex_subscription, 'state': 'loading'}
+        try:
+            now = time.monotonic()
+            if now - self.last_codex_check < minimum_interval:
+                return self.codex_subscription
+            self.last_codex_check = now
+            try:
+                sample = self.subscription_snapshot(self.read_codex_subscription())
+            except PluginUsageUnavailable as error:
+                previous = self.codex_subscription if error.keep_previous else {}
+                self.codex_subscription = {**previous, 'state': 'stale' if previous.get('windows') else 'unavailable',
+                                           'windows': previous.get('windows', {}), 'reason': str(error), 'code': error.code}
+            else:
+                self.codex_subscription = sample
+                try:
+                    atomic_write(self.codex_subscription_path, json.dumps(sample))
+                except OSError:
+                    logging.getLogger(__name__).warning('Codex 用量快照保存失败，请检查存储空间。')
+            return self.codex_subscription
+        finally:
+            self.codex_usage_lock.release()
+
+    def subscription_report(self):
+        # Keep the original Claude fields for clients that predate multiple providers.
+        return {**self.subscription, 'codex': self.codex_subscription} if self.codex_subscription else self.subscription
+
+    def refresh_plan_limits(self, *, minimum_interval=0):
+        if not (self.config.get('cloudcli') or {}).get('desktopQuestions') or not codex_account_models():
+            self.codex_subscription = {}
+            return self.refresh_subscription(minimum_interval=minimum_interval)
+        # Independent subscriptions. A missing or slow plugin cannot overwrite the other one.
+        worker = threading.Thread(target=self.refresh_codex_subscription,
+                                  kwargs={'minimum_interval': minimum_interval}, daemon=True)
+        worker.start()
+        claude = self.refresh_subscription(minimum_interval=minimum_interval)
+        worker.join(timeout=14)
+        return {**claude, 'codex': self.codex_subscription or {'state': 'loading', 'windows': {}}}
+
     def refresh_reply_subscription(self, done):
         try:
             self.refresh_subscription()
@@ -984,7 +1103,13 @@ class PublicServer(ThreadingHTTPServer):
         return self.subscription
 
     def account_footer(self, digest, model, usage, meter=None):
-        sample = self.subscription_after_reply()
+        if codex_model(model):
+            done = threading.Thread(target=self.refresh_codex_subscription, kwargs={'minimum_interval': 15}, daemon=True)
+            done.start()
+            done.join(timeout=REPLY_SUBSCRIPTION_WAIT)
+            sample = self.codex_subscription
+        else:
+            sample = self.subscription_after_reply()
         # The response is saved for replay before the handler posts the charge.
         # Subtract only the part of this turn that the live meter has not billed.
         amount = '暂不可用'
@@ -1003,9 +1128,11 @@ class PublicServer(ThreadingHTTPServer):
         except sqlite3.Error:
             pass
 
-        windows = sample['windows']
+        windows = sample.get('windows', {})
         values = []
         for key, label in (('five_hour', '5 h'), ('seven_day', '7 d')):
+            if codex_model(model) and key not in windows:
+                continue
             window = windows.get(key, {})
             used = window.get('used')
             reset = window.get('resets_at')
@@ -1095,7 +1222,7 @@ class PublicServer(ThreadingHTTPServer):
                 active, waiters, concurrency = self.queue.snapshot()
                 status.update(active=sum(active.values()), waiting=sum(waiters.values()),
                               concurrency=concurrency, concurrency_text=str(concurrency), queue_limit=self.queue.max_queue,
-                              subscription=self.subscription)
+                              subscription=self.subscription_report())
             return status
         if operation == 'enable_public':
             if request.get('accepted') is not True:
@@ -1108,6 +1235,11 @@ class PublicServer(ThreadingHTTPServer):
             raise ValueError(PUBLIC_DISABLED_MESSAGE)
         if operation in DIRECTORY or 'gateway_target' in request:
             return self.manage_bound_gateway(request, operation)
+        if operation == 'codex_login_complete':
+            if not (self.config.get('cloudcli') or {}).get('desktopQuestions'):
+                return {'scheduled': False}
+            self.next_codex_sync = 0
+            return {'scheduled': True}
         if operation == 'set_key_queue':
             enabled = request.get('enabled')
             if type(enabled) is not bool:
@@ -1134,11 +1266,26 @@ class PublicServer(ThreadingHTTPServer):
                 except CloudCliError as error:
                     raise ValueError(str(error)) from None
             try:
-                return {'models': backend.managed_models()}
+                result = {'models': backend.managed_models()}
             except CloudCliError as error:
                 raise ValueError(str(error)) from None
+            # This is the editor catalog for both new and existing Keys.
+            # Never expose credential, provider or project data through it.
+            if self.config['cloudcli'].get('desktopQuestions'):
+                try:
+                    choices = backend.codex_choices(access=lambda: True)
+                except CloudCliError:
+                    choices = {}
+                result['models'][:0] = [{'id': row['id'], 'name': row['display_name']}
+                                        for row in choices.values()]
+            return result
+        if operation == 'list' and request.get('analytics') == 'plan_limits':
+            # One management round trip for stock checks. No Key or request history.
+            return {'gateway_revision': GATEWAY_REVISION,
+                    'subscription': self.refresh_plan_limits(minimum_interval=60),
+                    'model_catalog': self.manage({'action': 'model_catalog'})}
         if operation == 'refresh_subscription':
-            return self.refresh_subscription()
+            return self.refresh_plan_limits()
         if operation == 'set_concurrency':
             concurrency = request.get('concurrency')
             try:
@@ -1180,6 +1327,7 @@ class PublicServer(ThreadingHTTPServer):
                       'can_delete_revoked_keys': True, 'key_policy_supported': True,
                       'project_bindings_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
                       'desktop_policy_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
+                      'codex_policy_supported': False,  # Hide the legacy exclusive grant on pre-120 editors.
                       'device_service_problem': device_service_problem(self.config),
                       'billing': {'cost_nanos': sum(key['cost_nanos'] for key in keys),
                                   'unpriced_tokens': sum(key['unpriced_tokens'] for key in keys)},
@@ -1189,7 +1337,7 @@ class PublicServer(ThreadingHTTPServer):
                       'key_queue':self.queue.key_status(), 'prompt_review':self.review_prompt.status()}
             if request.get('details') is True:
                 result.update(self.registry.overview(), recent=self.registry.recent_requests())
-                result['subscription'] = self.subscription
+                result['subscription'] = self.subscription_report()
                 period = request.get('analytics')
                 if isinstance(period, str) and period in ANALYTICS_RANGES:
                     result['analytics'] = self.registry.analytics(period)
@@ -1202,6 +1350,8 @@ class PublicServer(ThreadingHTTPServer):
             if budget is not None and (type(budget) is not int or not 0 <= budget <= 100_000_000):
                 raise ValueError('累计额度应为 0 到 1,000,000 美元，最多两位小数。')
             settings = {'budget_nanos': None if budget is None else budget * 10_000_000} if 'budget_cents' in request else {}
+            if 'codex_access' in request:
+                raise ValueError('GPT 已改为按模型授权，请刷新网关管理，在「模型管理」中设置此 Key 的权限。')
             for field in ('developer_mode', 'raw_messages'):
                 if field in request:
                     if type(request[field]) is not bool:

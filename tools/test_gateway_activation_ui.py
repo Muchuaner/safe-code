@@ -38,6 +38,7 @@ window.chrome = {webview: {postMessage({id, op, args}) {
     result = window.reviewSettings;
   } else if (args.action === 'list') {
     result = {prompt_review: window.reviewSettings, keys: window.activeKeys, can_delete_revoked_keys: true, key_policy_supported: true,
+      desktop_policy_supported: window.desktopPolicy, codex_policy_supported: window.supportsCodex,
       activation_required: !window.onlinePromotion && window.activeKeys.some(key => key.enabled),
       extra_key_notice: window.onlinePromotion && window.activeKeys.some(key => key.enabled) ? '高级功能，限时免费至 2026 年 12 月 31 日（含，北京时间）。' : null,
       active: window.concurrency > 1, active_count: window.concurrency > 1 ? 2 : 0,
@@ -47,6 +48,7 @@ window.chrome = {webview: {postMessage({id, op, args}) {
     window.usageLookups++;
     result = window.subscriptionFixture ?? {state: 'available', windows: {five_hour: {used: 23.5}, seven_day: {used: 92}}};
   } else if (args.action === 'model_catalog') {
+    window.requestedCatalogId = args.id;
     if (window.failModelCatalog) error = window.failModelCatalog;
     else result = {models: [
       {id: 'fable', name: 'Fable 5'}, {id: 'sonnet', name: 'Sonnet 5.5'},
@@ -54,6 +56,14 @@ window.chrome = {webview: {postMessage({id, op, args}) {
       {id: 'default', name: 'Default (recommended)'}, {id: 'best', name: 'Best available'},
       {id: 'opusplan', name: 'Opus Plan'}, {id: 'vendor/custom.model', name: 'Custom Model'}
     ]};
+    if (result && (window.sharedGptCatalog || (args.id && window.activeKeys.some(key => key.id === args.id && key.codex_access)))) {
+      if (window.codexOffline) result.codex_notice = '请在 CloudCLI 确认 Codex 已登录。';
+      else result.models.unshift({id:'safecode-codex-gpt-example', name:'GPT Example'});
+      if (window.delayCatalog) {
+        window.releaseCatalog = () => window.safeCodeNativeResponse({id, result});
+        return;
+      }
+    }
   } else if (args.action === 'set_concurrency') {
     window.concurrency = args.concurrency;
     result = {concurrency: window.concurrency};
@@ -65,6 +75,7 @@ window.chrome = {webview: {postMessage({id, op, args}) {
       error = '添加更多 API Key 需要正确的激活码。';
     } else {
       const key = Object.assign(window.addFixtureKey(), {note: args.note || '测试密钥',
+        developer_mode: args.developer_mode, codex_access: args.codex_access,
         allowed_models: args.allowed_models, expires_at: args.expires_at});
       result = {...key, ticket: 'sc2.fixture'};
     }
@@ -74,6 +85,8 @@ window.chrome = {webview: {postMessage({id, op, args}) {
   } else if (args.action === 'update') {
     window.updates.push(args);
     const key = window.activeKeys.find(key => key.id === args.id);
+    if ('codex_access' in args) key.codex_access = args.codex_access;
+    if ('developer_mode' in args) key.developer_mode = args.developer_mode;
     Object.assign(key, {note: args.note, allowed_models: args.allowed_models, expires_at: args.expires_at,
       expired: args.expires_at != null && args.expires_at <= Date.now() / 1000});
     result = {id: args.id};
@@ -329,6 +342,109 @@ def test_gateway_activation():
             browser.close()
 
 
+def test_ordinary_key_gpt_catalog():
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            executable_path='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless=True)
+        page = browser.new_page(viewport={'width': 1040, 'height': 760})
+        page.route('**/*', intercept)
+        page.add_init_script(NATIVE_FIXTURE)
+        page.add_init_script('window.desktopPolicy=true; window.sharedGptCatalog=true; window.supportsCodex=false')
+        page.goto(GATEWAY_URL)
+        page.locator('#create-key').click()
+        policy = page.locator('#model-policy')
+        model = page.locator('#allowed-models input[value="safecode-codex-gpt-example"]')
+        policy.select_option('selected')
+        expect(page.locator('#codex-access')).to_be_hidden()
+        expect(page.locator('#developer-mode')).not_to_be_checked()
+        expect(model).to_be_visible()
+        model.check()
+        page.locator('#save-key').click()
+        page.locator('#issued-dialog').get_by_role('button', name='完成').click()
+        issued = page.evaluate('issues[0]')
+        assert not issued['developer_mode'] and 'codex_access' not in issued
+        assert issued['allowed_models'] == ['safecode-codex-gpt-example']
+        page.get_by_role('row').filter(has_text='测试密钥').get_by_role('button', name='编辑').click()
+        expect(model).to_be_checked()
+        expect(page.locator('#developer-mode')).not_to_be_checked()
+        assert page.evaluate('requestedCatalogId === undefined')
+        browser.close()
+
+
+def test_codex_policy():
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            executable_path='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless=True)
+        page = browser.new_page(viewport={'width': 1040, 'height': 760})
+        page.route('**/*', intercept)
+        page.add_init_script(NATIVE_FIXTURE)
+        page.add_init_script('window.desktopPolicy = true')
+        page.goto(GATEWAY_URL)
+        developer, codex = page.locator('#developer-mode'), page.locator('#codex-access')
+        page.locator('#create-key').click()
+        developer.check()
+        expect(codex).to_be_hidden()  # old gateway
+        page.keyboard.press('Escape')
+        page.evaluate('window.supportsCodex = true')
+        page.locator('#refresh').click()
+        page.locator('#create-key').click()
+        expect(codex).to_be_hidden()
+        developer.check()
+        expect(codex).to_be_visible()
+        expect(codex).not_to_be_checked()
+        codex.check()
+        page.locator('#save-key').click()
+        page.locator('#issued-dialog').get_by_role('button', name='完成').click()
+        assert page.evaluate('issues[0].codex_access && issues[0].developer_mode')
+        edit = page.get_by_role('row').filter(has_text='测试密钥').get_by_role('button', name='编辑')
+        edit.click()
+        expect(codex).to_be_checked()
+        policy = page.locator('#model-policy')
+        model = page.locator('#allowed-models input[value="safecode-codex-gpt-example"]')
+        policy.select_option('selected')
+        expect(model).to_be_visible()
+        expect(page.locator('#model-status')).to_contain_text('共 9 项，含 1 款 GPT')
+        assert page.evaluate('requestedCatalogId === activeKeys[0].id')
+        model.check()
+        page.locator('#allowed-models input[value="sonnet"]').check()
+        page.locator('#save-key').click()
+        expect(page.locator('#key-editor')).to_be_hidden()
+        assert 'codex_access' not in page.evaluate('updates.at(-1)')
+        assert page.evaluate('updates.at(-1).allowed_models') == ['safecode-codex-gpt-example', 'sonnet']
+        page.evaluate('window.codexOffline = true')
+        edit.click()
+        expect(page.locator('#model-status')).to_contain_text('Codex')
+        expect(model).to_have_count(0)
+        expect(page.locator('#allowed-models input[value="sonnet"]')).to_be_checked()
+        page.evaluate('window.codexOffline = false')
+        page.locator('#reload-models').click()
+        expect(model).to_be_checked()
+        codex.uncheck()
+        expect(model).to_have_count(0)
+        expect(page.locator('#allowed-models input[value="sonnet"]')).to_be_checked()
+        page.evaluate('window.delayCatalog = true')
+        codex.check()
+        page.wait_for_function('!!window.releaseCatalog')
+        page.keyboard.press('Escape')
+        page.locator('#create-key').click()
+        policy.select_option('selected')
+        page.evaluate('window.releaseCatalog()')
+        expect(page.locator('#allowed-models input[value="sonnet"]')).not_to_be_checked()
+        expect(model).to_have_count(0)
+        assert page.evaluate('requestedCatalogId === undefined')
+        page.keyboard.press('Escape')
+        page.evaluate('window.delayCatalog = false')
+        edit.click()
+        expect(model).to_be_checked()
+        developer.uncheck()
+        expect(model).to_have_count(0)
+        expect(codex).to_be_hidden()
+        page.locator('#save-key').click()
+        expect(page.locator('#key-editor')).to_be_hidden()
+        assert page.evaluate('updates.at(-1).codex_access') is False
+        browser.close()
+
+
 def test_key_policy(screenshots=None):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
@@ -435,4 +551,6 @@ if __name__ == '__main__':
         args.screenshots.mkdir(parents=True, exist_ok=True)
     test_gateway_activation()
     test_key_policy(args.screenshots)
+    test_codex_policy()
+    test_ordinary_key_gpt_catalog()
     print('GATEWAY_ACTIVATION_AND_KEY_POLICY_OK')

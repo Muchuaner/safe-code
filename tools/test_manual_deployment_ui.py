@@ -99,7 +99,7 @@ def test_manual_deployment():
 
                 def assert_all_locked():
                     row_deployments = page.locator('#steps .deploy-button:not(.locale-settings-button)')
-                    assert row_deployments.count() == 7
+                    assert row_deployments.count() == 8
                     assert row_deployments.evaluate_all('(buttons) => buttons.every(button => button.disabled)')
                     expect(page.locator('#deploy-all')).to_be_disabled()
 
@@ -110,7 +110,7 @@ def test_manual_deployment():
                 batch = page.locator('#deploy-all')
                 connect('1.1.1.1')
                 assert_all_locked()
-                expect(page.locator('#overall-status')).to_have_text('2 / 7 已完成')
+                expect(page.locator('#overall-status')).to_have_text('2 / 8 已完成')
                 expect(page.locator('#overall-detail')).to_have_text('请先分别打开前两项「自定义」并保存设置。')
                 locale_button.click()
                 expect(locale).to_have_value('')
@@ -147,6 +147,13 @@ def test_manual_deployment():
 
                 batch.click()
                 expect(page.get_by_role('checkbox', name='选择更新系统并设置工作用户')).to_be_disabled()
+                expect(page.locator('#steps h3').nth(5)).to_have_text('安装 Claude Code')
+                expect(page.locator('#steps h3').nth(6)).to_have_text('安装 Codex CLI')
+                expect(page.locator('#steps h3').nth(7)).to_have_text('配置 SSH 安全通道')
+                expect(page.locator('#deployment-progress')).to_have_attribute('max', '8')
+                codex = page.get_by_role('checkbox', name='选择安装 Codex CLI')
+                expect(codex).to_be_enabled()
+                expect(codex).not_to_be_checked()
                 page.get_by_role('checkbox', name='选择本土化设置').check()
                 page.get_by_role('checkbox', name='选择安装 Chrome').check()
                 expect(batch).to_have_text('开始部署（2 项）')
@@ -156,6 +163,20 @@ def test_manual_deployment():
                     'localization', 'chrome',
                 ]
                 expect(page.locator('#steps .step-copy p').nth(1)).to_contain_text('部署完成')
+                batch.click()
+                expect(codex).not_to_be_checked()
+                codex.check()
+                expect(batch).to_have_text('开始部署（1 项）')
+                page.evaluate("window.deployFailure = 'Codex CLI 安装包校验失败，请检查来源后重试。'")
+                batch.click()
+                expect(page.locator('#app-message-body')).to_contain_text('安装包校验失败')
+                expect(page.locator('#steps .step-copy p').nth(6)).to_contain_text('安装包校验失败')
+                assert page.evaluate("window.calls.filter(c => c.op === 'deploy').at(-1).args.step") == 'codex'
+                page.locator('#app-message-confirm').click()
+                page.evaluate('window.deployFailure = null')
+                page.get_by_role('button', name='安装 Codex CLI：开始部署', exact=True).click()
+                expect(page.locator('#steps .step-copy p').nth(6)).to_contain_text('CloudCLI')
+                assert page.evaluate("window.calls.filter(c => c.op === 'deploy').at(-1).args.step") == 'codex'
                 page.get_by_role('button', name='更新系统并设置工作用户：更新', exact=True).click()
                 expect(page.get_by_role('button', name='更新系统并设置工作用户：已完成', exact=True)).to_be_disabled()
 

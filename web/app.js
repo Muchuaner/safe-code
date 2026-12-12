@@ -40,6 +40,7 @@ const tasks = [
   ['安装 Chrome', '安装 Chrome 浏览器，配置桌面启动入口。'],
   ['安装中文输入法', '按需安装 Fcitx5 拼音输入法，支持卸载。'],
   ['安装 Claude Code', '准备 Claude Code、Git 和 tmux 开发工具。'],
+  ['安装 Codex CLI', '可选。安装后在「维护模式 → 服务器服务」中登录。'],
   ['配置 SSH 安全通道', '通过加密隧道连接终端与远程桌面。']
 ];
 states = Array(tasks.length).fill('pending');
@@ -76,34 +77,96 @@ function sameServer(a, b) {
 }
 
 let pickerRequest = 0;
-async function openServerPicker(current, loadProfiles, choose) {
+async function openServerPicker(current, loadProfiles, choose, saveNote) {
   const dialog = $('#server-switch-dialog'), list = $('#server-switch-list'), status = $('#server-switch-status');
   if (!current || dialog.open) return;
   const request = ++pickerRequest;
+  const currentRequest = () => request === pickerRequest && dialog.open;
+  let editor = null;
   function select(profile) {
     dialog.close();
     choose(profile);
   }
+  function editNote(row, profile, trigger, describe) {
+    if (editor) { editor.querySelector('input').focus(); return; }
+    const form = editor = document.createElement('form');
+    form.className = 'server-note';
+    const input = document.createElement('input');
+    input.setAttribute('aria-label', '服务器备注');
+    input.autocomplete = 'off';
+    input.maxLength = 64;
+    input.placeholder = '本机备注，留空保存可清除';
+    input.value = profile.note || '';
+    const cancel = document.createElement('button'), save = document.createElement('button');
+    cancel.className = save.className = 'deploy-button';
+    cancel.type = 'button'; cancel.textContent = '取消';
+    save.type = 'submit'; save.textContent = '保存';
+    function finish() {
+      form.remove(); editor = null;
+      trigger.setAttribute('aria-expanded', 'false');
+      trigger.focus();
+    }
+    cancel.onclick = finish;
+    input.onkeydown = event => {
+      if (event.key === 'Escape' && !event.isComposing && !cancel.disabled) {
+        event.preventDefault(); event.stopPropagation(); finish();
+      }
+    };
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (save.disabled) return;
+      cancel.disabled = save.disabled = input.disabled = true;
+      try {
+        const saved = await saveNote({host:profile.host, username:profile.username, port:profile.port || 22, note:input.value.trim()});
+        if (!currentRequest()) return;
+        if (typeof saved !== 'string') throw new Error();
+        profile.note = saved; describe(); finish();
+        status.textContent = '';
+      } catch {
+        if (!currentRequest()) return;
+        status.textContent = '备注保存失败，请确认本机登录信息已解锁后重试。';
+        cancel.disabled = save.disabled = input.disabled = false;
+        input.focus();
+      }
+    };
+    form.append(input, cancel, save); row.append(form);
+    trigger.setAttribute('aria-expanded', 'true');
+    input.focus(); input.select();
+  }
   function render(profiles) {
     list.replaceChildren();
-    for (const profile of [current, ...profiles.filter(p => !sameServer(current, p))]) {
+    const activeProfile = profiles.find(p => sameServer(current, p));
+    for (const profile of [activeProfile || current, ...profiles.filter(p => !sameServer(current, p))]) {
       const row = document.createElement('li'), button = document.createElement('button');
       const label = document.createElement('span'), host = document.createElement('strong'), detail = document.createElement('small');
       const active = sameServer(current, profile);
       button.type = 'button';
       button.className = 'server-option';
-      host.textContent = profile.host;
-      detail.textContent = profile.username + ' · SSH ' + (profile.port || 22);
+      function describe() {
+        host.textContent = profile.note || profile.host;
+        host.classList.toggle('has-note', !!profile.note);
+        host.title = host.textContent;
+        detail.textContent = (profile.note ? profile.host + ' · ' : '') + profile.username + ' · SSH ' + (profile.port || 22);
+      }
+      describe();
       label.append(host, detail);
       button.append(label);
-      if (active) {
-        button.disabled = true;
+      button.disabled = active;
+      if (active || profile.connected) {
         const state = document.createElement('span');
-        state.className = 'server-current'; state.textContent = '当前连接'; button.append(state);
-      } else {
-        button.onclick = () => select(profile);
+        state.className = 'server-current'; state.textContent = active ? '当前连接' : '已连接'; button.append(state);
       }
-      row.append(button); list.append(row);
+      if (!active) button.onclick = () => select(profile);
+      row.append(button);
+      if (saveNote && (!active || activeProfile)) {
+        const note = document.createElement('button');
+        note.type = 'button'; note.className = 'deploy-button edit-server-note'; note.textContent = '备注';
+        note.setAttribute('aria-expanded', 'false');
+        note.setAttribute('aria-label', '备注 · ' + profile.username + '@' + profile.host + ':' + profile.port);
+        note.onclick = () => editNote(row, profile, note, describe);
+        row.append(note);
+      }
+      list.append(row);
     }
   }
   render([]);
@@ -224,7 +287,7 @@ function enterDeveloperPreview(){
   stopWork();serverConnection={ingressIp:'127.0.0.1',egressIp:'127.0.0.1'};
   $('#password').value='';$('#server-ingress').textContent='127.0.0.1';$('#server-address').textContent='127.0.0.1';$('#update-login-password').hidden=true;$('#disconnect-server').hidden=true;
   states=Array(tasks.length).fill('pending');taskLogs=Array(tasks.length).fill('');resetDeploymentSettings();
-  $('#rating-state').textContent='示例数据';$('#ip-location').textContent='开发预览';$('#ip-score').textContent='—';$('#score-unit').textContent='';
+  $('#rating-state').textContent='示例数据';$('#ip-location').textContent='开发预览';$('#ip-location').title='';$('#ip-score').textContent='—';$('#score-unit').textContent='';
   let banner=$('#developer-preview');if(!banner){banner=document.createElement('div');banner.id='developer-preview';banner.className='developer-preview';$('.window>.titlebar').insertBefore(banner,$('.window-controls'));}
   banner.replaceChildren(document.createTextNode('开发预览 · 未连接服务器 '));
   const back=document.createElement('button');back.className='text-button';back.textContent='返回登录';back.onclick=()=>location.reload();banner.append(back);
@@ -291,6 +354,7 @@ function renderTasks(){
     if(i===0||i===1){const settings=document.createElement('button');settings.className='deploy-button locale-settings-button';settings.textContent='自定义';settings.setAttribute('aria-label',i===0?'自定义工作用户和机器名称':'自定义本土化');settings.disabled=busy||(window.__safeCodeDesktop&&!!$('#developer-preview'));settings.onclick=i===1?openLocalization:()=>openAccountSettings();row.append(number,copy,settings,button);}else row.append(number,copy,button);return row;
   }));
   const completed=states.filter(state=>state==='done').length;
+  $('#deployment-progress').max=tasks.length;
   $('#deployment-progress').value=completed;
   $('#overall-status').textContent=completed===tasks.length?'全部配置完成':completed+' / '+tasks.length+' 已完成';
   const finished=completed===tasks.length;
@@ -316,6 +380,7 @@ const deploymentLogs = [
   ['检查浏览器安装环境…', '下载 Chrome 安装包… 38%', '安装 Chrome 浏览器…', '配置桌面启动入口…', 'Chrome 浏览器已就绪。'],
   ['检查中文输入支持…', '安装中文字体… 38%', '安装 Fcitx5 与拼音组件…', '配置中文输入与快捷键…', '中文输入法配置完成。'],
   ['检查 Git 与 tmux 依赖…', '下载 Claude Code… 45%', '安装 Claude Code 原生程序…', '校验程序版本与执行权限…', '开发工具安装完成，等待账号授权。'],
+  ['检查服务器架构…', '下载 Codex CLI…', '校验官方安装包…', '验证 Codex CLI 版本…', '安装完成，请在「维护模式 → 服务器服务」中登录。'],
   ['检查 SSH 与桌面监听端口…', '建立本地加密隧道…', '验证 SSH 通道连通性…', '检查远程桌面转发…', 'SSH 安全通道配置完成。']
 ];
 function updateTaskLog(index,message){
@@ -358,12 +423,12 @@ function isPublicIpv4(ip){
 async function queryIpInfo(ip){
   if(ipQueryController)ipQueryController.abort();
   if(!isPublicIpv4(ip)){
-    $('#rating-state').textContent='';$('#ip-location').textContent='美国 · 纽约';$('#ip-score').textContent='85';$('#score-unit').textContent=' / 100';
+    $('#rating-state').textContent='';$('#ip-location').textContent='美国';$('#ip-location').title='美国 · 纽约';$('#ip-score').textContent='85';$('#score-unit').textContent=' / 100';
     $('#score-source').title='当前为示例 IP，归属地与评分仅为界面示意；真实查询暂支持公网 IPv4。';return;
   }
   const controller=new AbortController();ipQueryController=controller;
   const timeout=setTimeout(()=>controller.abort(),35000);
-  $('#rating-state').textContent='查询中';$('#ip-location').textContent='正在查询…';$('#ip-score').textContent='—';$('#score-unit').textContent='';
+  $('#rating-state').textContent='查询中';$('#ip-location').textContent='正在查询…';$('#ip-location').title='';$('#ip-score').textContent='—';$('#score-unit').textContent='';
   try{
     const response=await fetch('https://ip.net.coffee/api/ip/lookup/'+encodeURIComponent(ip),{signal:controller.signal,credentials:'omit',referrerPolicy:'no-referrer'});
     if(!response.ok)throw new Error('查询失败');const data=await response.json();if(ipQueryController!==controller)return;

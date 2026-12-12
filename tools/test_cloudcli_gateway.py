@@ -100,6 +100,16 @@ class CloudAgentFixture(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
+        if self.path.startswith('/api/agent/') and hasattr(self.server, 'agent_caps'):
+            if self.headers.get('x-api-key') != API_KEY:
+                self.send_json({}, 403)
+            elif self.path == '/api/agent/capabilities':
+                self.send_json(self.server.agent_caps)
+            elif self.path == '/api/agent/sessions/'+CLOUD_SESSION:
+                self.send_json(self.server.agent_status)
+            else:
+                self.send_json({}, 404)
+            return
         if (self.path.startswith('/api/projects') and getattr(self.server, 'reject_web_token', None)
                 and self.headers.get('Authorization') == 'Bearer '+self.server.reject_web_token):
             return self.send_json({'error':'Invalid or expired token'},401)
@@ -126,6 +136,13 @@ class CloudAgentFixture(BaseHTTPRequestHandler):
             started = self.server.running_since
             running = [{'sessionId': existing['sessionId'], 'provider': 'claude', 'startedAt': started}] if started is not None else []
             self.send_json({'data': {'sessions': running}})
+            return
+        if self.path == '/api/providers/codex/auth/status':
+            self.send_json({'data': {'provider': 'codex', 'installed': True,
+                                    'authenticated': getattr(self.server, 'codex_login', False)}})
+            return
+        if self.path == '/api/providers/codex/models':
+            self.send_json({'data': {'provider': 'codex', 'models': {'OPTIONS': self.server.codex_models}}})
             return
         if self.path != '/api/providers/claude/models':
             self.send_error(404)
@@ -255,6 +272,7 @@ class CloudCLIStreamTests(unittest.TestCase):
                   '```sh\r\nprintf "not prose"\r\n```\r\n'
                   + ''.join(f'- Case {i} with `item{i}`.\r\n' for i in range(8)))
         batches = []
+        concurrent = threading.Barrier(3, timeout=5)
 
         def provider(_key, payload, policy, **options):
             batch = json.loads(payload)
@@ -263,16 +281,17 @@ class CloudCLIStreamTests(unittest.TestCase):
             self.assertEqual(options, {'translate':True, 'timeout':30})
             self.assertNotIn('printf', payload)
             self.assertNotIn('/ticket/status', payload)
-            if len(batches) > 1:
+            concurrent.wait()
+            if '0' not in batch:
                 raise TimeoutError
             lines = {}
             for index, line in batch.items():
                 tokens = re.findall(r'\[\[SC_LITERAL_\d+\]\]', line)
                 if 'What it does' in line:
-                    lines[index] = tokens[0]+'功能'
+                    lines[index] = '功能'
                 elif 'For ' in line:
-                    bullets, name, path = tokens
-                    lines[index] = f'{bullets}请 {name} 检查 {path}。'
+                    name, path = tokens
+                    lines[index] = f'请 {name} 检查 {path}。'
                 elif 'Leave' in line:
                     lines[index] = '错误译文丢了路径。'
                 elif 'continuation' in line:
@@ -282,8 +301,8 @@ class CloudCLIStreamTests(unittest.TestCase):
         with (patch.object(reviewer, 'deepseek_response', side_effect=provider),
               self.assertLogs(review_module.__name__, 'WARNING') as logged):
             translated = reviewer.translate_answer('fixture', source)
-        self.assertEqual(len(batches), 2)
-        self.assertFalse(set(batches[0]) & set(batches[1]))
+        self.assertEqual(sorted(map(len, batches)), [4, 4, 4])
+        self.assertEqual(len(set().union(*batches)), 12)
         self.assertIn('reason=invalid_translation', logged.output[0])
         self.assertIn('reason=timeout', logged.output[1])
         expected = (source.replace('# What it does:', '# 功能')
@@ -301,9 +320,10 @@ class CloudCLIStreamTests(unittest.TestCase):
             batch = json.loads(payload)
             self.assertEqual(set(batch), {'0','1','2'})
             self.assertEqual(options['timeout'],30)
-            prefix, name = review_module.ANSWER_PLACEHOLDER.findall(batch['1'])
-            return json.dumps({'lines':{'0':'**测试结果：**', '1':f'{prefix}**{name}**：重启后继续显示原有视图。',
-                                        '2':'打开报告。'}})
+            name, = review_module.ANSWER_PLACEHOLDER.findall(batch['1'])
+            self.assertTrue(batch['1'].startswith('**'))
+            return json.dumps({'0':'**测试结果：**', '1':f'**{name}**：重启后继续显示原有视图。\n',
+                               '2':'打开报告。'})
 
         with (patch.object(reviewer,'deepseek_response',side_effect=provider) as deepseek,
               self.assertLogs(review_module.__name__, 'WARNING') as logged):
@@ -659,11 +679,12 @@ class CloudCLIStreamTests(unittest.TestCase):
             {'sessionId':scope,'kind':'text','role':'assistant','content':'The background work finished.'},
         ]
         states = iter([True, False, False])
-        progress = gateway.CloudCliProgress(None, None, model=MODEL)
+        progress = gateway.CloudCliProgress(unittest.mock.Mock(), None, model=MODEL)
         socket = gateway.CloudCliSocketEvents(Socket(None,events), scope,
                                                background_state=lambda:next(states),progress=progress)
         socket.background_history = lambda _: [
-            {'text':'The background work finished.'},{'text':'Recovered after the web socket changed.'}]
+            {'id':'live','text':'The background work finished.'},
+            {'id':'recovered','text':'Recovered after the web socket changed.'}]
         with patch.object(socket,'BACKGROUND_QUIET_SECONDS',0), self.assertRaises(StopIteration) as result:
             next(gateway.cloudcli_events(socket,progress))
         self.assertEqual(result.exception.value[0], scope)
@@ -674,6 +695,107 @@ class CloudCLIStreamTests(unittest.TestCase):
         self.assertLess(text.index('Recovered after the web socket changed.'),text.index('后台任务已结束'))
         self.assertEqual(progress.tasks,{'a':'completed'})
         self.assertIsNone(progress.followup_cutoff)
+
+    def test_background_history_restores_missing_text_before_the_task_finishes(self):
+        from websocket import ABNF, WebSocketTimeoutException
+
+        clock = 0
+        frames = iter([
+            (0, {'kind': 'text', 'role': 'assistant', 'content': 'The task has started.'}),
+            (0, {'kind': 'complete', 'exitCode': 0}),
+            (1, {'kind': 'text', 'role': 'assistant', 'content': 'Progress from the live stream.'}),
+            (20, {'kind': 'stream_delta', 'content': 'Progress from '}),
+            (20, {'kind': 'stream_delta', 'content': 'saved history.'}),
+            (20, {'kind': 'text', 'role': 'assistant', 'content': 'Progress from saved history.'}),
+            (21, {'kind': 'text', 'role': 'assistant', 'content': 'A later live message.'}),
+        ])
+
+        class Socket:
+            next_frame = next(frames, None)
+
+            def settimeout(self, timeout):
+                self.timeout = timeout
+
+            def recv_data(self, *, control_frame):
+                nonlocal clock
+                deadline = clock + self.timeout if self.timeout is not None else float('inf')
+                if self.next_frame is None or self.next_frame[0] > deadline:
+                    clock = deadline
+                    raise WebSocketTimeoutException()
+                clock, frame = self.next_frame
+                self.next_frame = next(frames, None)
+                return ABNF.OPCODE_TEXT, json.dumps({**frame, 'sessionId': CLOUD_SESSION}).encode()
+
+        stream = unittest.mock.Mock()
+        emitted = []
+        stream.text.side_effect = lambda text: emitted.append((clock, text))
+        progress = gateway.CloudCliProgress(stream, None, model=MODEL)
+        events = gateway.CloudCliSocketEvents(Socket(), CLOUD_SESSION, progress=progress,
+                                              background_state=lambda:clock < 35)
+        history = [
+            {'id': 'live', 'text': 'Progress from the live stream.'},
+            {'id': 'missed', 'text': 'Progress from saved history.'},
+        ]
+        events.background_history = lambda _: history
+        with patch.object(gateway.time, 'monotonic', side_effect=lambda:clock), self.assertRaises(StopIteration) as result:
+            next(gateway.cloudcli_events(events, progress))
+        text = shown(result.exception.value[1])
+        self.assertEqual(text.count('Progress from the live stream.'), 1)
+        self.assertEqual(text.count('Progress from saved history.'), 1)
+        self.assertTrue(any(t < 20 and 'Progress from saved history.' in part for t, part in emitted))
+        self.assertLess(text.index('Progress from saved history.'), text.index('A later live message.'))
+        self.assertIn('后台任务已结束', text)
+        self.assertGreaterEqual(clock, 35)
+
+    def test_stopped_monitor_waits_for_its_replacement_and_streams_a_reply_after_two_hours(self):
+        from websocket import WebSocketTimeoutException
+
+        clock = 0
+        ready = [
+            {'kind': 'task_notification', 'taskId': 'old-monitor', 'status': 'stopped'},
+            {'kind': 'text', 'role': 'user', 'content': '<task-notification>Sample finished</task-notification>'},
+            {'kind': 'complete', 'exitCode': 0},
+            {'kind': 'text', 'role': 'user', 'content': '(no content)'},
+        ]
+        later = [
+            {'kind': 'task_started', 'taskId': 'new-monitor'},
+            {'kind': 'task_status', 'taskId': 'new-monitor', 'status': 'completed'},
+            {'kind': 'text', 'role': 'assistant', 'content': 'The results are ready.'},
+            {'kind': 'text', 'role': 'user', 'content': 'New request in the browser.'},
+            {'kind': 'text', 'role': 'assistant', 'content': 'Response to the new request.'},
+        ]
+
+        class Socket(ChatSocketFixture):
+            def recv_data(self, *, control_frame):
+                nonlocal clock
+                opcode, data = super().recv_data(control_frame=control_frame)
+                if data:
+                    return opcode, data
+                if clock >= 2 * 60 * 60 and later:
+                    self.events = iter([{**event, 'sessionId': CLOUD_SESSION} for event in later])
+                    later.clear()
+                    return super().recv_data(control_frame=control_frame)
+                clock += 3
+                raise WebSocketTimeoutException()
+
+        source = Socket(None, [{**event, 'sessionId': CLOUD_SESSION} for event in ready])
+        stream = unittest.mock.Mock()
+        progress = gateway.CloudCliProgress(stream, None, model=MODEL)
+        events = gateway.CloudCliSocketEvents(source, CLOUD_SESSION,
+                                               background_state=lambda: 0 < clock < 2 * 60 * 60,
+                                               progress=progress)
+        with patch.object(gateway.time, 'monotonic', side_effect=lambda: clock), self.assertRaises(StopIteration) as result:
+            next(gateway.cloudcli_events(events, progress))
+        session, content, _ = result.exception.value
+        self.assertEqual(session, CLOUD_SESSION)
+        self.assertEqual(progress.tasks, {'old-monitor': 'stopped', 'new-monitor': 'completed'})
+        text = shown(content)
+        self.assertEqual(text.count(gateway.BACKGROUND_RUNNING_NOTICE), 1)
+        self.assertEqual(text.count('The results are ready.'), 1)
+        self.assertLess(text.index(gateway.BACKGROUND_RUNNING_NOTICE), text.index('The results are ready.'))
+        self.assertNotIn('未返回额外的助手文字', text)
+        self.assertNotIn('Response to the new request.', text)
+        self.assertGreaterEqual(clock, 2 * 60 * 60)
 
     def test_background_completion_gap_keeps_the_automatic_followup_in_the_same_stream(self):
         from websocket import WebSocketTimeoutException
@@ -805,16 +927,21 @@ class CloudCLIGatewayTests(unittest.TestCase):
         with closing(sqlite3.connect(backend.path)) as db, db:
             db.execute('INSERT INTO sessions VALUES (?,?,?,1)',
                        (namespace,gateway.history_signature(existing,'cloudcli'),CLOUD_SESSION))
-            db.execute('INSERT INTO session_state VALUES (?,?,?,?,?)',(namespace,CLOUD_SESSION,MODEL,'anchor',100))
+            db.execute('INSERT INTO session_state VALUES (?,?,?,?,?)',(namespace,CLOUD_SESSION,MODEL,None,100))
         rows = [{'sessionId':CLOUD_SESSION,'kind':'text','role':role,'content':text,'id':str(index),
                  'timestamp':f'1970-01-01T00:01:{seconds}Z'}
                 for index,(role,text,seconds) in enumerate((
                     ('assistant','Acknowledged.','39'),
-                    ('assistant','First background progress.','41'),
-                    ('assistant','Second background progress.','42'),
-                    ('user','New independent web message.','43'),
-                    ('assistant','Answer to that message.','44')))]
+                    ('user','<task-notification>Native result</task-notification>','40'),
+                    ('user','(no content)','41'),
+                    ('assistant','First background progress.','42'),
+                    ('assistant','Second background progress.','43'),
+                    ('user','New independent web message.','44'),
+                    ('assistant','Answer to that message.','45')))]
         with patch.object(backend,'history_pages',return_value=[(rows,False)]):
+            self.assertEqual(backend.desktop_followup_export(scope,False),{'messages':[]})
+            with closing(sqlite3.connect(backend.path)) as db, db:
+                db.execute('INSERT INTO desktop_followups VALUES (?,?,?,NULL)',(namespace,CLOUD_SESSION,100))
             result = backend.desktop_followup_export(scope,False)
             self.assertEqual([row['text'] for row in result['messages']],
                              ['First background progress.','Second background progress.'])
@@ -2215,6 +2342,184 @@ class CloudCLIGatewayTests(unittest.TestCase):
             {'role': 'user', 'content': 'Continue after the interruption.'}])
         return broken, retry
 
+    def restart_with_pending_turn(self, *, legacy=False, reviewed=False):
+        if reviewed:
+            self.manager.review_prompt = lambda text: 'Reviewed: '+text
+        broken, retry = self.record_interruption_without_history()
+        with closing(sqlite3.connect(self.manager.cloudcli.path)) as db, db:
+            self.assertEqual(db.execute('DELETE FROM interrupted_continuations').rowcount, 1)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM restart_turn_receipts').fetchone(), (1,))
+            if legacy:
+                db.execute('DELETE FROM restart_turn_receipts')
+        self.start_gateway()
+        self.manager.restore_desktop_history = True
+        return broken, retry
+
+    def test_restart_recovers_a_rewritten_turn_in_its_original_session(self):
+        broken, retry = self.restart_with_pending_turn(reviewed=True)
+        replacement = str(uuid.uuid4())
+        self.assertEqual(self.request(broken, session=replacement)[0], 409)
+        with patch.object(self.manager.cloudcli, 'running_sessions', return_value=[{'sessionId': CLOUD_SESSION}]):
+            status, error = self.request(retry, session=replacement)
+            self.assertEqual(status, 409)
+            self.assertIn('原 CloudCLI 会话仍在运行', error['error']['message'])
+        self.assertEqual(len(self.cloud.requests), 2)
+        self.cloud.reply = (200, cloud_turn('Recovered on the original thread.'))
+        status, reply = self.request(retry, session=replacement)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+        self.assertEqual(self.cloud.requests[-1][2]['message'], retry['messages'][-1]['content'])
+        self.assertEqual(self.request(retry), (200, reply))
+        self.assertEqual(self.request({**broken, 'output_config': {'effort': 'high'}})[0], 409)
+        self.assertEqual(len(self.cloud.requests), 3)
+        self.assertFalse(self.cloud.created_sessions)
+
+    def test_restart_recovers_a_legacy_receipt_even_after_a_rejected_desktop_attempt(self):
+        broken, retry = self.restart_with_pending_turn(legacy=True)
+        retry['messages'].insert(-1, {'role': 'user', 'content': 'An earlier unsent attempt.'})
+        self.cloud.reply = (200, cloud_turn('Recovered on the original thread.'))
+        status, reply = self.request(retry)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+        self.assertEqual(self.cloud.requests[-1][2]['message'], retry['messages'][-1]['content'])
+        self.assertEqual(self.request(broken)[0], 409)
+        self.assertEqual(len(self.cloud.requests), 3)
+        self.assertFalse(self.cloud.created_sessions)
+
+    def legacy_background_restart(self):
+        self.config['desktopQuestions'] = {'username': 'fixture-user', 'password': 'fixture-password'}
+        self.save_config()
+        self.start_gateway()
+        backend = self.manager.cloudcli
+        namespace = backend.identity+':'+self.session
+        cutoff = int(time.time())-30
+        marker = 'Continue the existing CloudCLI conversation. SafeCode checkpoint '+uuid.uuid4().hex+'.'
+        pending = 'legacy-background-retry'
+        with closing(sqlite3.connect(backend.path)) as db, db:
+            db.execute('INSERT INTO sessions VALUES (?,?,?,?)',
+                       (namespace, 'newer-desktop-checkpoint', CLOUD_SESSION, cutoff+2))
+            db.execute('INSERT INTO session_state VALUES (?,?,?,?,?)',
+                       (namespace, CLOUD_SESSION, MODEL, None, cutoff+2))
+            db.execute('INSERT INTO desktop_followups VALUES (?,?,?,NULL)', (namespace, CLOUD_SESSION, cutoff))
+            db.execute('INSERT INTO compact_receipts VALUES (?,?,?,?)',
+                       (namespace, 'older-desktop-checkpoint', CLOUD_SESSION, marker))
+            db.execute('INSERT INTO requests VALUES (?,?,NULL,?)', (pending, namespace, cutoff+3))
+            db.execute('INSERT INTO request_operations VALUES (?,?,1)', (pending, pending))
+        wrapper = gateway.DESKTOP_COMPACT_PREFIX+'\n\nSummary:\n'+marker
+        history = [{'role': 'user', 'content': wrapper},
+                   {'role': 'assistant', 'content': '> **SafeCode** · 已接收任务\n\n'}]
+        events = (
+            ('user', '<task-notification>Monitor ended.</task-notification>', -1),
+            ('user', '(no content)', 1),
+            ('assistant', 'Previously shown progress.', 2),
+            ('assistant', 'No response requested.', 4),
+            ('assistant', 'A progress update saved before the reboot.', 5),
+        )
+        self.cloud.history = [
+            {'sessionId': CLOUD_SESSION, 'id': str(index), 'kind': 'text', 'role': role, 'content': text,
+             'timestamp': datetime.fromtimestamp(cutoff+offset, timezone.utc).isoformat()}
+            for index, (role, text, offset) in enumerate(events)
+        ]
+        return conversation('unused', messages=[*history, {'role': 'user', 'content': 'Progress?'}]), pending
+
+    def test_restart_repairs_anchorless_background_after_a_scoped_compaction(self):
+        retry, pending = self.legacy_background_restart()
+        with patch.object(self.manager, 'review_prompt', side_effect=AssertionError('Local replay must not be reviewed.')):
+            status, reply = self.request(retry)
+            self.assertEqual(status, 200, reply)
+            self.assertIn('A progress update saved before the reboot.', shown(reply['content']))
+            self.assertNotIn('Previously shown progress.', shown(reply['content']))
+            self.assertNotIn('No response requested.', shown(reply['content']))
+            self.assertEqual(self.request(retry), (200, reply))
+        self.assertFalse(self.cloud.requests)
+        with closing(sqlite3.connect(self.manager.cloudcli.path)) as db:
+            self.assertEqual(db.execute('SELECT pending FROM request_operations WHERE identity=?',
+                                        (pending,)).fetchone(), (1,))
+        follow = conversation('unused', messages=[
+            *retry['messages'], {'role': 'assistant', 'content': reply['content']},
+            {'role': 'user', 'content': 'Keep going on this conversation.'}])
+        self.assertEqual(self.request(follow)[0], 200)
+        request, = self.cloud.requests
+        self.assertEqual(request[2]['sessionId'], CLOUD_SESSION)
+        self.assertEqual(request[2]['message'].split('\n\n',1)[0], 'Keep going on this conversation.')
+        self.assertFalse(self.cloud.created_sessions)
+
+    def test_restart_background_repair_requires_the_original_window_and_native_state(self):
+        retry, _ = self.legacy_background_restart()
+        self.assertEqual(self.request(retry, session=str(uuid.uuid4()))[0], 409)
+        forged = {**retry, 'messages': [
+            {**retry['messages'][0], 'content': retry['messages'][0]['content']+' altered'}, *retry['messages'][1:]]}
+        self.assertEqual(self.request(forged)[0], 409)
+        self.cloud.running_since = int(time.time()*1000)
+        self.assertEqual(self.request(retry)[0], 409)
+        self.cloud.running_since = None
+        self.cloud.history[-1].update(role='user', content='A new task typed in the browser.')
+        self.assertEqual(self.request(retry)[0], 409)
+        self.assertFalse(self.cloud.requests)
+        self.assertFalse(self.cloud.created_sessions)
+
+    def test_restart_background_repair_can_sync_without_additional_native_text(self):
+        retry, _ = self.legacy_background_restart()
+        self.cloud.history.pop()
+        status, reply = self.request(retry)
+        self.assertEqual(status, 200, reply)
+        self.assertIn('已恢复原 CloudCLI 会话', shown(reply['content']))
+        self.assertFalse(self.cloud.requests)
+
+    def test_restart_does_not_dispatch_after_completion_or_a_web_message(self):
+        _, retry = self.restart_with_pending_turn()
+        original_history = self.cloud.history[:]
+        for row in ({'sessionId':CLOUD_SESSION, 'kind':'text', 'role':'assistant', 'content':'Finished in the browser.'},
+                    cloud_user('A new message sent from the browser.')):
+            with self.subTest(role=row['role']):
+                self.cloud.history[:] = [*original_history, row]
+                self.assertEqual(self.request(retry)[0], 409)
+                self.assertEqual(len(self.cloud.requests), 2)
+        self.assertFalse(self.cloud.created_sessions)
+
+    def test_restart_rechecks_native_status_at_dispatch(self):
+        _, retry = self.restart_with_pending_turn()
+        running_sessions = [[], [], [{'sessionId': CLOUD_SESSION}]]
+        with patch.object(self.manager.cloudcli, 'running_sessions', side_effect=running_sessions):
+            status, error = self.request(retry)
+        self.assertEqual(status, 409)
+        self.assertIn('原 CloudCLI 会话仍在运行', error['error']['message'])
+        self.assertEqual(len(self.cloud.requests), 2)
+        self.cloud.reply = (200, cloud_turn())
+        self.assertEqual(self.request(retry)[0], 200)
+        self.assertEqual(len(self.cloud.requests), 3)
+
+    def test_agent_status_holds_a_restart_until_the_original_session_is_idle(self):
+        _, retry = self.restart_with_pending_turn()
+        self.cloud.agent_caps = {'permissionModes': {'claude': ['default']}, 'sessionStatus': True}
+        self.cloud.agent_status = dict(sessionId=CLOUD_SESSION, provider='claude', processing=True)
+        self.manager.cloudcli.agent_features_until = 0
+        status, error = self.request(retry)
+        self.assertEqual(status, 409)
+        self.assertIn('未重复发送', error['error']['message'])
+        self.assertEqual(len(self.cloud.requests), 2)
+        self.cloud.agent_status['processing'] = False
+        self.cloud.reply = (200, cloud_turn())
+        status, response = self.request(retry)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+        self.assertEqual(self.cloud.requests[-1][2]['permissionMode'], 'default')
+        self.assertEqual(self.request(retry), (status, response))
+        self.assertEqual(len(self.cloud.requests), 3)
+
+    def test_restart_checks_native_status_when_desktop_omits_the_failed_send(self):
+        broken, retry = self.restart_with_pending_turn()
+        retry['messages'] = [*broken['messages'][:-1], retry['messages'][-1]]
+        with patch.object(self.manager.cloudcli, 'running_sessions', return_value=[{'sessionId': CLOUD_SESSION}]):
+            status, error = self.request(retry)
+        self.assertEqual(status, 409)
+        self.assertIn('原 CloudCLI 会话仍在运行', error['error']['message'])
+        self.assertEqual(len(self.cloud.requests), 2)
+        self.cloud.reply = (200, cloud_turn())
+        self.assertEqual(self.request(retry)[0], 200)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+        self.assertEqual(len(self.cloud.requests), 3)
+
     def test_retry_with_a_new_desktop_id_writes_to_the_interrupted_cloudcli_session(self):
         broken, retry = self.record_interruption_without_history()
         replacement = str(uuid.uuid4())
@@ -2800,6 +3105,281 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.cloud.model_options = []
         with self.assertRaises(gateway.CloudCliError):
             backend.managed_models()
+
+    def setup_codex(self):
+        self.enable_cloudcli_web_fixture()
+        self.native_catalog.return_value = {'data': []}
+        self.cloud.model_options = [{'value': 'sonnet', 'label': 'Sonnet'}]
+        self.cloud.codex_login = True
+        self.cloud.codex_models = [
+            {'value': 'gpt-example', 'label': 'GPT Example', 'effort': {'values': [
+                {'value': 'high'}, {'value': 'medium'}, {'value': 'max'}]}},
+            {'value': 'gpt-hidden'}, {'value': 'gpt-unavailable'}]
+        cache = self.home/'.codex/models_cache.json'
+        cache.parent.mkdir()
+        cache.write_text(json.dumps({'models': [
+            {'slug': 'gpt-example', 'visibility': 'list', 'supported_reasoning_levels': [
+                {'effort': 'medium'}, {'effort': 'high'}]},
+            {'slug': 'gpt-hidden', 'visibility': 'hide'}, {'slug': 'gpt-unlisted', 'visibility': 'list'}]}))
+        self.cloud.existing_session = {'sessionId': CLOUD_SESSION, 'provider': 'codex', 'isArchived': False}
+        return gateway.CODEX_PREFIX+'gpt-example'
+
+    def test_key_editor_catalog_is_shared_live_and_does_not_grant_access(self):
+        model = self.setup_codex()
+        owner, other = 'a' * 64, 'b' * 64
+        state = self.home/'editor-policy'
+        (state/'keys').mkdir(parents=True)
+        (state/public_gateway.PUBLIC_ENABLED).touch()
+        public = object.__new__(public_gateway.PublicServer)
+        public.root = state
+        public.registry = public_gateway.KeyRegistry(state, legacy_codex_key=owner)
+        with patch('management.premium_request'):
+            for key in (owner, other):
+                public.registry.issue(key, developer_mode=key == owner)
+        public.config = {'cloudcli': self.manager.cloudcli.config}
+        public.lock = threading.RLock()
+        public.catalog_backend = self.manager.cloudcli
+        def catalog(**options):
+            return public.manage({'action': 'model_catalog', **options})
+        claude = {'models': [{'id': 'sonnet', 'name': 'Sonnet'}]}
+        self.cloud.model_options.append({'value': model, 'label': 'Reserved alias'})
+        for options in ({}, {'id': other}, {'id': owner}):
+            self.assertEqual(catalog(**options)['models'],
+                             [{'id': model, 'name': 'GPT Example'}, *claude['models']])
+        self.assertIsNone(public.catalog_backend.codex_access)
+        public.registry.update(other, '', 0, allowed_models=json.dumps(['sonnet']))
+        self.assertEqual(catalog(id=other), catalog())
+        self.assertFalse(public.codex_allowed(other))
+        self.cloud.codex_login = False
+        self.assertEqual(catalog(), claude)
+        self.assertFalse(self.cloud.requests)
+
+    def test_codex_ordinary_key_policy_applies_to_desktop_alias_and_dispatch(self):
+        model = self.setup_codex()
+        state = self.home/'codex-policy'
+        (state/'keys').mkdir(parents=True)
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                        '-subj', '/CN=Fixture', '-keyout', state/'key.pem', '-out', state/'cert.pem'],
+                       check=True, capture_output=True, timeout=5)
+        owner, other = 'a'*64, 'b'*64
+        public = public_gateway.PublicServer(state, {'bind': '127.0.0.1', 'port': 0, 'codexAdminKeyId': owner})
+        self.addCleanup(public.server_close)
+        with patch('management.premium_request'):
+            for key in (owner, other):
+                public.registry.issue(key, developer_mode=key == owner)
+        backend = public.account(owner, 'macos').cloudcli
+        other_backend = public.account(other, 'macos').cloudcli
+        handler = SimpleNamespace(server=public, digest=other)
+        public_gateway.PublicHandler.check_model(handler, model)
+        alias = gateway.CODEX_DESKTOP_PREFIX+'example'
+        self.assertEqual(other_backend.resolve_model(alias), (model, None))
+        self.assertEqual(other_backend.catalog(web_desktop=True)['data'][-1]['id'], model)
+        public.registry.update(other, '', 0, allowed_models=json.dumps(['sonnet']))
+        with self.assertRaises(gateway.CloudCliError) as denied:
+            public_gateway.PublicHandler.check_model(handler, model)
+        self.assertEqual(denied.exception.status, 403)
+        handler.digest = owner
+        public_gateway.PublicHandler.check_model(handler, model)
+        for web in (True, False):
+            rows = backend.catalog(web_desktop=web)['data']
+            self.assertEqual(rows[-1]['id'], model)
+            alias = rows[-1]['desktop_model_id']
+            self.assertEqual(alias, gateway.CODEX_DESKTOP_PREFIX+'example')
+            self.assertEqual(rows[-1]['display_name'], 'GPT Example')
+            self.assertEqual(backend.resolve_model(alias), (model, None))
+            with self.assertRaises(gateway.CloudCliError):
+                other_backend.resolve_model(alias)
+            with self.assertRaises(gateway.CloudCliError):
+                public_gateway.PublicHandler.check_model(SimpleNamespace(server=public, digest=other), alias)
+            with self.assertRaises(gateway.CloudCliError):
+                backend.resolve_model(alias+'-unlisted')
+            self.assertEqual(rows[-1]['supported_effort_levels'], ['medium', 'high'])
+            self.assertEqual(sum(gateway.codex_model(row['id']) for row in rows), 1)
+            self.assertFalse(any(gateway.codex_model(row['id']) for row in other_backend.catalog(web_desktop=web)['data']))
+            self.assertFalse(any(gateway.codex_model(row['id']) for row in backend.catalog({'sonnet'}, web_desktop=web)['data']))
+        with self.assertRaises(gateway.CloudCliError):
+            other_backend.resolve_model(model)
+        public.registry.update(owner, '', 0, developer_mode=False)
+        self.assertEqual(backend.resolve_model(model), (model, None))
+        public.registry.revoke(owner)
+        with self.assertRaises(gateway.CloudCliError):
+            backend.resolve_model(model)
+        self.assertEqual([x['id'] for x in backend.catalog(web_desktop=True)['data']], ['sonnet'])
+        self.assertFalse(self.cloud.requests)
+
+    def test_codex_catalog_fails_closed_without_affecting_claude(self):
+        model = self.setup_codex()
+        backend = self.manager.cloudcli
+        backend.codex_access = lambda: True
+        self.assertEqual(backend.resolve_model(model, effort='high'), (model, 'high'))
+        for target, effort in ((model, 'max'), (model+'[1m]', None), (gateway.CODEX_PREFIX+'gpt-hidden', None)):
+            with self.assertRaises(gateway.CloudCliError):
+                backend.resolve_model(target, effort=effort)
+        self.cloud.codex_login = False
+        for invalid in (False, True):
+            if invalid:
+                self.cloud.codex_login = True
+                (self.home/'.codex/models_cache.json').write_text('invalid')
+            self.assertEqual([r['id'] for r in backend.catalog(web_desktop=True)['data']], ['sonnet'])
+            with self.assertRaises(gateway.CloudCliError):
+                backend.resolve_model(model)
+        self.assertFalse(self.cloud.requests)
+
+    def test_codex_ultra_requires_both_catalogs_and_the_base_permission(self):
+        model = self.setup_codex()
+        backend = self.manager.cloudcli
+        backend.codex_access = lambda: True
+        route = gateway.CODEX_DESKTOP_ULTRA_PREFIX+'example'
+        fixed = gateway.CODEX_ULTRA_PREFIX+'gpt-example'
+        self.assertEqual(gateway.canonical_gateway_model(route), model)
+        self.assertEqual(gateway.canonical_gateway_model(fixed), model)
+        self.cloud.codex_models[0]['effort']['values'].append({'value': 'ultra'})
+        with self.assertRaisesRegex(gateway.CloudCliError, '思考深度'):
+            backend.resolve_model(route)
+        cache = self.home/'.codex/models_cache.json'
+        account = json.loads(cache.read_text())
+        account['models'][0]['supported_reasoning_levels'] += [{'effort': 'ultra'}, {'effort': 'max'}]
+        cache.write_text(json.dumps(account))
+        self.assertEqual(backend.resolve_model(route, effort='medium'), (model, 'ultra'))
+        self.assertEqual(backend.resolve_model(fixed), (model, 'ultra'))
+        self.assertEqual(backend.resolve_model(model, effort='ultra'), (model, 'ultra'))
+        self.assertEqual(backend.resolve_model(model, effort='max'), (model, 'max'))
+        rows = backend.catalog({model}, web_desktop=True)['data']
+        self.assertEqual([x['id'] for x in rows], [model, fixed])
+        self.assertEqual(rows[-1]['desktop_model_id'], route)
+        self.assertEqual(rows[-1]['display_name'], 'GPT Example · Ultra')
+        self.assertNotIn('supported_effort_levels', rows[-1])
+        self.assertFalse(backend.catalog({fixed}, web_desktop=True)['data'])
+        self.assertEqual([r['id'] for r in backend.catalog({model})['data']], [model])
+        self.cloud.codex_models[0]['effort']['values'].pop()
+        with self.assertRaisesRegex(gateway.CloudCliError, '思考深度'):
+            backend.resolve_model(route)
+        backend.codex_access = lambda: False
+        with self.assertRaisesRegex(gateway.CloudCliError, '模型权限'):
+            backend.resolve_model(route)
+
+    def test_desktop_codex_effort_picker_caps_only_the_variable_gpt_route(self):
+        model = self.setup_codex()
+        backend = self.manager.cloudcli
+        backend.codex_access = lambda: True
+        cache = self.home/'.codex/models_cache.json'
+        account = json.loads(cache.read_text())
+        account['models'][0]['supported_reasoning_levels'] = [
+            {'effort': v} for v in gateway.CODEX_EFFORTS]
+        cache.write_text(json.dumps(account))
+        option = self.cloud.codex_models[0]['effort']
+        for levels in (gateway.CODEX_EFFORTS, gateway.EFFORT_ORDER, ('low','medium','high'),
+                       ('low','medium'), ('low',), ('medium','high','max'), ('low','high')):
+            with self.subTest(levels=levels):
+                option['values'] = [{'value': v} for v in levels]
+                rows = backend.catalog({model}, web_desktop=True)['data']
+                normal = rows[0]
+                self.assertEqual(normal['id'], model)
+                self.assertEqual(normal['desktop_model_id'], gateway.CODEX_DESKTOP_PREFIX+'example')
+                self.assertEqual(normal['display_name'], 'GPT Example')
+                self.assertEqual(normal['supported_effort_levels'], list(levels))
+                if levels[:2] == ('low', 'medium'):
+                    self.assertEqual(normal['behaves_as'], 'claude-sonnet-5')
+                else:
+                    self.assertNotIn('behaves_as', normal)
+                self.assertNotIn('behaves_as', backend.catalog({model})['data'][0])
+                self.assertEqual(len(rows), 2 if 'ultra' in levels else 1)
+                if len(rows) == 2:
+                    self.assertNotIn('behaves_as', rows[1])
+                    self.assertEqual(backend.resolve_model(rows[1]['desktop_model_id'], effort='low'), (model, 'ultra'))
+                for level in levels:
+                    self.assertEqual(backend.resolve_model(normal['desktop_model_id'], effort=level), (model, level))
+        backend.codex_access = lambda: False
+        self.assertFalse(backend.catalog({model}, web_desktop=True)['data'])
+
+    def test_codex_sync_is_additive_and_never_copies_unsupported_effort(self):
+        self.setup_codex()
+        backend = self.manager.cloudcli
+        cache = self.home/'.codex/models_cache.json'
+        account = json.loads(cache.read_text())
+        for slug in ('gpt-9.1-astra', 'gpt-9.1-sol', '../not-a-model'):
+            account['models'].append({'slug': slug, 'visibility': 'list', 'default_reasoning_level': 'persistent',
+                'supported_reasoning_levels': [{'effort': k} for k in ('medium', 'ultra', 'persistent')]})
+        cache.write_text(json.dumps(account))
+        opts = dict(CUSTOM_MODELS_ONLY=False, OPTIONS=self.cloud.codex_models, EFFORT_LEVELS=['medium','ultra'])
+        def allowed(model):
+            return model == gateway.CODEX_PREFIX+'gpt-9.1-astra'
+        with patch.object(backend, 'web_request') as send:
+            backend.register_codex_models(dict(opts, CUSTOM_MODELS_ONLY=True), allowed)
+            backend.register_codex_models(dict(opts, BEDROCK={'active': True}), allowed)
+            backend.register_codex_models(opts, lambda _: False)
+            send.assert_not_called()
+            backend.register_codex_models(opts, allowed)
+            self.assertEqual(send.call_args.args[:2], ('POST', '/api/providers/codex/models'))
+            data = json.loads(send.call_args.args[2])
+            self.assertEqual(data, dict(id='gpt-9.1-astra', model='GPT-9.1 Astra',
+                                        effort=dict(values=['medium', 'ultra'], default='medium')))
+            opts['OPTIONS'].append({'value': data['id']})
+            backend.register_codex_models(opts, allowed)
+            send.assert_called_once()
+
+    def test_session_status_is_authenticated_and_never_rebinds_a_different_app_session(self):
+        self.setup_codex()
+        backend = self.manager.cloudcli
+        self.cloud.agent_caps = {'permissionModes': {'claude': ['default']}, 'sessionStatus': True}
+        self.cloud.agent_status = dict(sessionId=CLOUD_SESSION, provider='claude', processing=False,
+                                       providerSessionId='new-native-id')
+        gateway.verify_cloudcli_agent(backend.config)
+        backend.check_session_status(CLOUD_SESSION, 'claude')
+        for change in [dict(processing=True), dict(processing=0), dict(provider='codex'), dict(sessionId='other')]:
+            with patch.dict(self.cloud.agent_status, change), self.assertRaises(gateway.CloudCliError) as blocked:
+                backend.check_session_status(CLOUD_SESSION, 'claude')
+            self.assertEqual(blocked.exception.status, 409)
+        with self.assertRaises(gateway.CloudCliError):
+            backend.check_session_status('missing-id', 'claude')
+        self.assertFalse(self.cloud.requests)
+
+    def test_codex_web_session_reuses_conversation_and_keeps_permission_checks(self):
+        model = self.setup_codex()
+        self.manager.cloudcli.codex_access = lambda: True
+        model = self.manager.cloudcli.codex_choices()[model]['desktop_model_id']
+        self.manager.default_cloudcli_auto = True
+        self.manager.account_footer = lambda *_: self.fail('Claude quota used for Codex')
+        self.manager.cloudcli.open_live_usage = lambda: self.fail('Claude usage read for Codex')
+        sent = []
+        events = [{'kind': 'text', 'provider': 'codex', 'role': 'assistant', 'sessionId': CLOUD_SESSION,
+                   'content': 'GPT answer.'},
+                  {'kind': 'complete', 'provider': 'codex', 'sessionId': CLOUD_SESSION, 'actualSessionId': CLOUD_SESSION},
+                  {'kind': 'status', 'provider': 'codex', 'text': 'token_budget', 'sessionId': CLOUD_SESSION,
+                   'tokenBudget': {'inputTokens': 13, 'outputTokens': 7}}]
+        body = conversation('First question', model=model)
+        def run(payload, mode=None):
+            return self.manager.run(payload, session_header=self.session, permission_mode=mode)
+        with patch.object(gateway, 'cloudcli_websocket', return_value=(
+                lambda *a, **kw: ChatSocketFixture(sent.append, events), OSError)):
+            for mode in ('plan', 'dontAsk', 'acceptEdits'):
+                with self.assertRaises(gateway.CloudCliError):
+                    run(body, mode)
+            reply = run(body)
+            self.assertEqual(reply['usage']['input_tokens'], 13)
+            self.assertIn('GPT answer.', str(reply['content']))
+            self.assertEqual(run(body), reply)
+            body['messages'].extend([{'role': 'assistant', 'content': reply['content']},
+                                     {'role': 'user', 'content': 'Continue'}])
+            with self.assertRaisesRegex(gateway.CloudCliError, '新建'):
+                run({**body, 'model': 'sonnet'})
+            self.cloud.existing_session['provider'] = 'claude'
+            with self.assertRaisesRegex(gateway.CloudCliError, 'Codex 原会话'):
+                run(body)
+            self.cloud.existing_session['provider'] = 'codex'
+            events[-1]['tokenBudget'] = {'inputTokens': 34, 'outputTokens': 12}
+            continued = run(body, 'default')
+            self.assertEqual(continued['usage']['input_tokens'], 21)
+            self.assertEqual(continued['usage']['output_tokens'], 5)
+            self.assertEqual(run(body, 'default'), continued)
+        self.assertEqual([s['provider'] for s in self.cloud.created_sessions], ['codex'])
+        self.assertEqual([s['options']['permissionMode'] for s in sent], ['auto', 'default'])
+        for item in sent:
+            self.assertEqual((item['sessionId'], item['type']), (CLOUD_SESSION, 'chat.send'))
+            self.assertEqual(item['options']['model'], 'gpt-example')
+            self.assertEqual(item['options']['effort'], 'medium')
+            self.assertFalse(item['options']['unattended'])
+        self.assertFalse(self.cloud.requests)
 
     def test_public_key_model_permissions_expiry_and_renewal(self):
         self.use_automatic_models(web_catalog=True)
@@ -4837,11 +5417,139 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 self.assertEqual(self.request(branch,session=str(uuid.uuid4()),timeout=16)[0],200)
             partial = conversation('unused',messages=[prompt['messages'][0],
                                    {'role':'assistant','content':'request failed.'},branch['messages'][-1]])
+            fork_id = 'partial-cloudcli-fork-fixture'
+            self.cloud.reply = (200,cloud_turn('Continued the fork.',session_id=fork_id))
             with patch.object(backend,'history_users',return_value=[original]):
                 self.assertEqual(self.request(partial,session=str(uuid.uuid4()))[0],200)
         self.assertEqual(requests,[('POST',f'/api/providers/sessions/{CLOUD_SESSION}/fork',{})]*2)
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'],fork_id)
         self.assertEqual(self.cloud.history[-1],original)
+
+    def test_paired_rewind_binds_verified_fork_before_dispatch_and_replays_once(self):
+        self.enable_cloudcli_web_fixture()
+        backend = self.manager.cloudcli
+        device = {'id': CLIENT_ID, 'workspace_machine': 'a' * 64, 'platform': 'windows',
+                  'hostname': 'Example PC', 'alias': 'desk-pc', 'command': 'ssh desk-pc'}
+        backend.device = device
+        self.cloud.track_history = True
+        first = conversation('First task.', system=desktop_environment(r'C:\Users\example\Desktop'))
+        status, reply = self.request(first)
+        self.assertEqual(status, 200, reply)
+        prefix = [*first['messages'], {'role': 'assistant', 'content': reply['content']}]
+        second = [*prefix, {'role': 'user', 'content': 'Original second task.'}]
+        self.assertEqual(self.request(conversation('unused', messages=second))[0], 200)
+        original = copy.deepcopy(self.cloud.history)
+        fork = 'rewound-cloudcli-session'
+        copied = [{**row, 'sessionId': fork, 'transcriptAnchorId': str(uuid.uuid4())} for row in original]
+        anchor = copied[-1]['transcriptAnchorId']
+        dest = str(uuid.uuid4())
+        edit = conversation('unused', messages=[*prefix, {'role': 'user', 'content': 'Replace the second task.'}])
+        posts, commands, targets = [], [], []
+        native = backend.web_request
+
+        def web(method, path, *args, **kwargs):
+            if path.endswith('/fork'):
+                posts.append((method, path, json.loads(args[0])))
+                return {'data': {'sessionId': fork}}
+            return native(method, path, *args, **kwargs)
+
+        def sent(command):
+            commands.append(command)
+            with closing(sqlite3.connect(backend.path)) as db:
+                targets.extend(db.execute('SELECT machine,device FROM session_device_targets WHERE session=?', (fork,)))
+            copied[-1] = {**cloud_user(command['content']), 'sessionId': fork}
+
+        events = [{'kind': 'history_truncated', 'sessionId': fork, 'anchorId': anchor},
+                  {'kind': 'text', 'role': 'assistant', 'sessionId': fork, 'content': 'Edited reply.'},
+                  {'kind': 'complete', 'sessionId': fork, 'exitCode': 0}]
+        with patch.object(backend, 'web_request', side_effect=web), \
+             patch.object(backend, 'history_users', side_effect=lambda sid, **kw: original if sid == CLOUD_SESSION else copied), \
+             patch.object(gateway, 'cloudcli_websocket', return_value=(
+                 lambda *a, **kw: ChatSocketFixture(sent, events), OSError)):
+            status, edited = self.request(edit, session=dest)
+            self.assertEqual(status, 200, edited)
+            self.assertEqual(self.request(edit, session=dest), (200, edited))
+        self.assertEqual(posts, [('POST', f'/api/providers/sessions/{CLOUD_SESSION}/fork',
+                                  {'upToAnchorId': original[-1]['transcriptAnchorId']})])
+        self.assertEqual(targets, [(device['workspace_machine'], CLIENT_ID)])
+        self.assertEqual([cmd['sessionId'] for cmd in commands], [fork])
+        self.assertEqual(self.cloud.history, original)
+        with closing(sqlite3.connect(backend.path)) as db:
+            self.assertEqual(dict(db.execute('SELECT scope,session FROM sessions')), {
+                backend.identity+':'+self.session: CLOUD_SESSION, backend.identity+':'+dest: fork})
+
+    def test_unverified_or_replaced_pairing_cannot_allocate_a_fork(self):
+        backend = self.manager.cloudcli
+        backend.device = {'id': CLIENT_ID, 'workspace_machine': 'machine', 'platform': 'macos',
+                          'hostname': 'Example Mac', 'command': 'ssh desk-mac'}
+        branch = ('source-scope', CLOUD_SESSION, '/project', '/Users/example', MODEL, 'tip', 'tip')
+        with closing(sqlite3.connect(backend.path)) as db, patch.object(backend, 'web_request') as native:
+            for target in (None, ('other', CLIENT_ID), ('machine', 'old-device')):
+                with self.subTest(target=target):
+                    if target:
+                        with db:
+                            db.execute('INSERT OR REPLACE INTO session_device_targets VALUES (?,?,?)',
+                                       (CLOUD_SESSION, *target))
+                    with self.assertRaises(gateway.CloudCliError) as caught:
+                        backend.fork_desktop_branch(branch, 'destination')
+                    self.assertEqual(caught.exception.status, 409)
+            native.assert_not_called()
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM desktop_branch_receipts').fetchone(), (0,))
+
+    def test_retry_verifies_the_original_fork_after_an_index_failure_and_restart(self):
+        backend = self.manager.cloudcli
+        device = {'id': CLIENT_ID, 'workspace_machine': 'machine', 'platform': 'macos',
+                  'hostname': 'Example Mac', 'command': 'ssh desk-mac'}
+        backend.device = device
+        source = cloud_user('Original user prompt.')
+        fork = {**source, 'sessionId': 'verified-fork', 'transcriptAnchorId': 'new-anchor'}
+        branch = ('original', CLOUD_SESSION, '/project', '/Users/example', MODEL, source['transcriptAnchorId'], None)
+        with closing(sqlite3.connect(backend.path)) as db:
+            # The source predates enrollment records. Only position zero proves the original instruction.
+            instruction = backend.host_instruction(*branch[2:4])
+            with db:
+                db.execute('INSERT INTO workspace_prompts VALUES (?,?,?,?)',
+                           ('original', CLOUD_SESSION, 0, hashlib.sha256(instruction.encode()).hexdigest()))
+            with patch.object(backend, 'running_sessions', return_value=[]), \
+                 patch.object(backend, 'history_users', side_effect=[[source], gateway.CloudCliError('index', 503)]), \
+                 patch.object(backend, 'web_request', return_value={'data': {'sessionId': fork['sessionId']}}) as post:
+                with self.assertRaises(gateway.CloudCliError):
+                    backend.fork_desktop_branch(branch, 'destination')
+                post.assert_called_once()
+            self.assertIsNone(db.execute('SELECT session FROM session_device_targets').fetchone())
+            restarted = gateway.CloudCliBackend(backend.path.parent, backend.config, device)
+            with patch.object(restarted, 'running_sessions', return_value=[]), \
+                 patch.object(restarted, 'history_users', side_effect=[[source], [fork]]), \
+                 patch.object(restarted, 'web_request') as post:
+                route, edit = restarted.fork_desktop_branch(branch, 'destination')
+                self.assertEqual((route[0], edit), (fork['sessionId'], None))
+                post.assert_not_called()
+            self.assertEqual(db.execute('SELECT * FROM session_device_targets').fetchall(),
+                             [(fork['sessionId'], 'machine', CLIENT_ID)])
+            self.assertIsNone(db.execute('SELECT session FROM sessions').fetchone())
+
+    def test_uncertain_fork_not_posted_twice_and_conflicting_target_never_rebound(self):
+        backend = self.manager.cloudcli
+        source = cloud_user('Original user prompt.')
+        branch = ('original', CLOUD_SESSION, '/project', '', MODEL, source['transcriptAnchorId'], None)
+        with closing(sqlite3.connect(backend.path)) as db, \
+             patch.object(backend, 'running_sessions', return_value=[]), \
+             patch.object(backend, 'history_users', return_value=[source]), \
+             patch.object(backend, 'web_request', side_effect=gateway.CloudCliError('timeout', 504)) as post:
+            with self.assertRaisesRegex(gateway.CloudCliError, 'timeout'):
+                backend.fork_desktop_branch(branch, 'destination')
+            with self.assertRaisesRegex(gateway.CloudCliError, '尚未确认'):
+                backend.fork_desktop_branch(branch, 'destination')
+            post.assert_called_once()
+            with db:
+                db.execute('INSERT INTO session_device_targets VALUES (?,?,?)', ('occupied', 'other', 'old'))
+            post.side_effect = [gateway.CloudCliError('busy', 409), {'data': {'sessionId': 'occupied'}}]
+            with self.assertRaisesRegex(gateway.CloudCliError, 'busy'):
+                backend.fork_desktop_branch(branch, 'another')
+            with self.assertRaisesRegex(gateway.CloudCliError, '冲突'):
+                backend.fork_desktop_branch(branch, 'another')
+            self.assertEqual(db.execute('SELECT * FROM session_device_targets').fetchall(),
+                             [('occupied', 'other', 'old')])
 
     def test_native_bounded_fork_can_recreate_its_last_user_anchor(self):
         backend = self.manager.cloudcli
@@ -4864,13 +5572,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
         with patch.object(backend,'running_sessions',return_value=[]), \
                 patch.object(backend,'history_users',side_effect=history), \
                 patch.object(backend,'web_request',return_value={'data':{'sessionId':fork_id}}) as native:
-            route,edit = backend.fork_desktop_branch(branch)
+            route,edit = backend.fork_desktop_branch(branch, 'destination-scope')
             self.assertEqual(route[0],fork_id)
             self.assertEqual(edit,(cloned[-1]['transcriptAnchorId'],)*2)
             self.assertEqual(json.loads(native.call_args.args[2]),{'upToAnchorId':tip})
             cloned[0]['content'] = 'An unexpected previous prompt.'
             with self.assertRaisesRegex(gateway.CloudCliError,'与已核实的原对话不一致'):
-                backend.fork_desktop_branch(branch)
+                backend.fork_desktop_branch(branch, 'destination-scope')
 
     def test_legacy_tail_with_malformed_running_row_is_a_route_conflict(self):
         backend = self.manager.cloudcli
@@ -4896,16 +5604,16 @@ class CloudCLIGatewayTests(unittest.TestCase):
             with self.subTest(rows=rows), patch.object(backend, 'running_sessions', return_value=rows), \
                     patch.object(backend, 'web_request') as upstream:
                 with self.assertRaises(gateway.CloudCliError) as caught:
-                    backend.fork_desktop_branch(branch)
+                    backend.fork_desktop_branch(branch, 'destination-scope')
                 self.assertEqual((caught.exception.status, caught.exception.route_reason), (409, reason))
                 upstream.assert_not_called()
 
     def test_latest_fork_waits_for_its_known_earlier_user_rows(self):
         backend = self.manager.cloudcli
         source = [cloud_user(text) for text in ('First prompt.', 'Second prompt.', 'Latest prompt.')]
-        fork = 'partially-indexed-fork'
-        copied = [{**row, 'sessionId':fork, 'transcriptAnchorId':str(uuid.uuid4())} for row in source]
         for anchor in (None, source[-1]['transcriptAnchorId']):
+            fork = str(uuid.uuid4())
+            copied = [{**row, 'sessionId':fork, 'transcriptAnchorId':str(uuid.uuid4())} for row in source]
             with self.subTest(anchor=anchor):
                 published = iter([copied[:-1],copied])
                 def history(session, **options):
@@ -4914,7 +5622,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 with patch.object(backend,'running_sessions',return_value=[]), \
                         patch.object(backend,'history_users',side_effect=history), \
                         patch.object(backend,'web_request',return_value={'data':{'sessionId':fork}}) as native:
-                    route, _ = backend.fork_desktop_branch(branch)
+                    route, _ = backend.fork_desktop_branch(branch, 'destination-'+str(anchor))
                     self.assertEqual(route[0],fork)
                     self.assertEqual(route[-1],copied[-1]['transcriptAnchorId'])
                     native.assert_called_once()
@@ -5162,14 +5870,26 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
         first_anchor = self.cloud.history[0]['transcriptAnchorId']
         events[0]['anchorId'] = first_anchor
+        self.cloud.agent_caps = {'permissionModes': {'claude': ['default']}, 'sessionStatus': True}
+        self.cloud.agent_status = dict(sessionId=CLOUD_SESSION, provider='claude', processing=False,
+                                       providerSessionId='old-transcript')
+        self.manager.cloudcli.agent_features_until = 0
 
         def replace_first(action):
             actions.append(action)
             self.cloud.history[:] = [cloud_user(action['content'])]
+            self.cloud.agent_status['providerSessionId'] = 'new-transcript'
 
+        fresh = conversation('Replace the first question')
         with patch.object(gateway, 'cloudcli_websocket', return_value=(
                 lambda *a, **kw: ChatSocketFixture(replace_first, events), OSError)):
-            self.assertEqual(self.request(conversation('Replace the first question'))[0], 200)
+            status, first_edit = self.request(fresh)
+            self.assertEqual(status, 200)
+        fresh['messages'].extend([{'role': 'assistant', 'content': first_edit['content']},
+                                  {'role': 'user', 'content': 'Resume the replacement transcript'}])
+        self.assertEqual(self.request(fresh)[0], 200)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+        self.assertEqual(self.cloud.requests[-1][2]['message'], 'Resume the replacement transcript')
         self.assertEqual(actions[-1]['anchorId'], first_anchor)
         self.assertTrue(actions[-1]['content'].startswith('Replace the first question\n\nThe user\'s computer is'))
         self.assertIn('/Users/example/Work', actions[-1]['content'])

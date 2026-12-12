@@ -18,6 +18,7 @@ import sys
 import tempfile
 
 from desktop_gateway import (CLOUDCLI_CONFIG, CLOUDCLI_MODEL_ID, DEFAULT_CLOUDCLI_MODELS, DEFAULT_CLOUDCLI_PROJECT, CloudCliKeyRejected, GatewayError,
+                             CloudCliBackend, agent_metadata,
                              cloudcli_config, cloudcli_extended_context, cloudcli_requires_loopback,
                              cloudcli_web_login, cloudcli_web_origin, cloudcli_websocket,
                              load_cloudcli_config, verify_cloudcli_agent, gateway_error_text)
@@ -221,6 +222,26 @@ def rollback_public_gateway_config(path, digest, backup=None):
         else:
             saved, _ = read_object(backup)
             atomic_settings_bytes(path, saved, original)
+
+
+def check_managed_cloudcli(port, *, upgraded):
+    """Read the local server as the workspace user. Never start a model or export credentials."""
+    config = load_cloudcli_config()
+    if not config or config['port'] != port:
+        raise ValueError('CloudCLI 授权和受管服务端口不一致，请核对网关设置。')
+    if upgraded and not agent_metadata(config, 'capabilities'):
+        raise ValueError('新版 CloudCLI 的 Agent 接口未就绪。')
+    if not config.get('desktopQuestions'):
+        return {'web': False}
+    with tempfile.TemporaryDirectory() as directory:
+        backend = CloudCliBackend(Path(directory), config)
+        if not upgraded:
+            return {'web': True, 'busy': bool(backend.running_sessions(timeout=5))}
+        result = backend.web_request('GET', '/api/providers/codex/models', timeout=5)
+        data = result.get('data') or {}
+        if data.get('provider') != 'codex' or not isinstance((data.get('models') or {}).get('OPTIONS'), list):
+            raise ValueError('新版 CloudCLI 未返回 Codex 模型目录。')
+        return {'web': True}
 
 
 def prepare_public_gateway(home, state, options, backup=None):
@@ -502,7 +523,12 @@ def main():
 
 
 if __name__ == '__main__':
-    if len(sys.argv) in (2, 3) and sys.argv[1] == '--check-cloudcli' and os.getuid():
+    if len(sys.argv) == 4 and sys.argv[1] == '--probe-managed-cloudcli' and os.getuid():
+        try:
+            print(json.dumps(check_managed_cloudcli(int(sys.argv[2]), upgraded=sys.argv[3]=='after')))
+        except (ValueError, OSError, GatewayError, KeyError, TypeError, AttributeError):
+            sys.exit(1)
+    elif len(sys.argv) in (2, 3) and sys.argv[1] == '--check-cloudcli' and os.getuid():
         try:
             port = int(sys.argv[2]) if len(sys.argv) == 3 else 3001
             if not 1 <= port <= 65535:

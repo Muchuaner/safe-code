@@ -13,7 +13,40 @@ using Microsoft.Extensions.Logging;
 namespace SafeCode.Desktop;
 internal static class MacSelfTest
 {
-    private static void CheckSplitSessionDirectories()
+    private static void CheckDesktopPicker()
+    {
+        var catalog=JsonNode.Parse("""
+            [
+                {"id":"default","desktop_model_id":"safecode-cloudcli-default"},
+                {"id":"best","desktop_model_id":"safecode-cloudcli-best"},
+                {"id":"fable"},{"id":"sonnet"},{"id":"sonnet[1m]"},{"id":"opus"},
+                {"id":"opus[1m]"},{"id":"haiku"},{"id":"opusplan"},
+                {"id":"vendor/custom","display_name":"Opus 5.5"},
+                {"id":"claude-sonnet-latest"},{"id":"claude-haiku-5-5","auto_mode_classifier":true}
+            ]
+            """)!.AsArray();
+        string[] original=["safecode-cloudcli-default","safecode-cloudcli-best","fable","sonnet","sonnet[1m]","opus","opus[1m]","haiku","opusplan",
+            "vendor/custom","claude-sonnet-latest"];
+        void Check(IEnumerable<string> expected)
+        {
+            var (models,classifier,_,_)=DesktopKeyAccess.ReadModelCatalog(catalog);
+            if(classifier!="claude-haiku-5-5"||!models.Select(m=>(string?)m!["name"]).SequenceEqual(expected)
+                ||DesktopKeyAccess.DesktopMenu.Prepare(models,true).Discovery!=null)
+                throw new Exception("模型目录隐藏了仍需使用的别名、误用了分类器或改变了排列顺序。");
+        }
+        Check(original);
+        catalog.Insert(2,new JsonObject { ["id"]="claude-opus-5-5" });
+        Check(new[]{"claude-opus-5-5"}.Concat(original.Skip(2).Where(id=>!id.StartsWith("opus",StringComparison.Ordinal))));
+        if(DesktopKeyAccess.ReadModelCatalog(catalog).HistoryFallback!="safecode-cloudcli-default")
+            throw new Exception("精简菜单改变了旧会话的默认路由。");
+        foreach(var id in new[]{"claude-opus-5","claude-sonnet-5-5","claude-fable-5-2","claude-haiku-4-5-20251001"})
+            catalog.Add(new JsonObject { ["id"]=id });
+        Check(["claude-opus-5-5","vendor/custom","claude-sonnet-latest","claude-opus-5",
+            "claude-sonnet-5-5","claude-fable-5-2","claude-haiku-4-5-20251001"]);
+        Console.WriteLine("DESKTOP_PICKER_FILTERS_ONLY_VERSIONED_FAMILIES_OK");
+    }
+
+    private static async Task CheckSplitSessionDirectories()
     {
         var root = Directory.CreateTempSubdirectory().FullName;
         try
@@ -48,6 +81,18 @@ internal static class MacSelfTest
             SetAccount(profile,first);
             if (modes.Read(session) != "plan" || modes.PlanWorkspace(session) != native)
                 throw new Exception("未从同账户的原生会话目录读取计划模式。");
+            foreach (object? flag in new object?[] { true, false, "true", null })
+            {
+                const string model = "safecode-claude-desktop/example";
+                File.WriteAllText(Record(native,first,organization),JsonSerializer.Serialize(new
+                {
+                    cliSessionId=session,permissionMode="auto",model,ultracode=true,sessionSettings=new { ultracode=flag }
+                }));
+                var selected = await modes.ReadForSendAsync(session,CancellationToken.None);
+                if (selected?.Mode != "auto" || selected?.UltracodeModel != (flag is true ? model : null))
+                    throw new Exception("未按当前会话的原生开关读取 GPT 强度。");
+            }
+            SetMode(Record(native,first,organization),"plan");
             var coworkSession = Guid.NewGuid();
             var cowork = Path.Combine(native,"local-agent-mode-sessions",first.ToString("D")[..8]);
             var coworkRoot = Directory.CreateDirectory(Path.Combine(cowork,organization[..8])).FullName;
@@ -183,13 +228,14 @@ internal static class MacSelfTest
         if(!LocalSecrets.Unprotect(cipher).SequenceEqual(plain))throw new Exception("加密保存往返失败。");
         cipher[^1]^=1;try{LocalSecrets.Unprotect(cipher);throw new Exception("接受了被改写的密文。");}catch(CryptographicException){}
         CheckSavedLoginProfiles();
-        CheckSplitSessionDirectories();
+        await CheckSplitSessionDirectories();
         CheckNativePlanPreview();
         ClaudeDesktopLanguageChecks.Run();
         if(MacClients.Quote("a'b")!="'a'\\''b'")throw new Exception("Shell 参数转义失败。");
         string Feed(string suffix)=>JsonSerializer.Serialize(new{tag_name="Beta-0.4.4.2",draft=false,prerelease=true,assets=new[]{new{name="SafeCode-Beta-0.4.4.2-"+suffix,browser_download_url="https://github.com/Muchuaner/safe-code/releases/download/Beta-0.4.4.2/SafeCode-Beta-0.4.4.2-"+suffix,digest="sha256:"+new string('a',64),size=123}}});
         using(var win=JsonDocument.Parse(Feed("Setup-x64.exe")))if(ClientServices.ParseRelease(win.RootElement,"Beta-0.4.4.1","macOS-arm64.dmg").CanInstall)throw new Exception("Mac 更新误选 Windows 安装包。");
         using(var mac=JsonDocument.Parse(Feed("macOS-arm64.dmg")))if(!ClientServices.ParseRelease(mac.RootElement,"Beta-0.4.4.1","macOS-arm64.dmg").CanInstall||ClientServices.ParseRelease(mac.RootElement,"Beta-0.4.4.1","macOS-x64.dmg").CanInstall)throw new Exception("架构筛选失败。");
+        CheckDesktopPicker();
         var catalog=JsonNode.Parse("""
             [
                 {"id":"default","display_name":"Default (recommended)","desktop_model_id":"safecode-cloudcli-default"},
@@ -201,7 +247,7 @@ internal static class MacSelfTest
                 {"id":"claude-fixture-classifier","auto_mode_classifier":true}
             ]
             """)!.AsArray();
-        var (models,classifier)=DesktopKeyAccess.ReadModelCatalog(catalog);
+        var (models,classifier,_,_)=DesktopKeyAccess.ReadModelCatalog(catalog);
         string[] names=["safecode-cloudcli-default","safecode-cloudcli-opus","safecode-ultracode/opus",
             "vendor/custom-model","safecode-cloudcli-opusplan"];
         if(!models.Select(model=>(string?)model?["name"]).SequenceEqual(names)||
@@ -210,6 +256,48 @@ internal static class MacSelfTest
            (string?)models[1]!["behavesAs"]!="claude-fixture-opus"||models[2]!["behavesAs"] is not null||
            (string?)models[3]!["maxEffort"]!="high"||classifier!="claude-fixture-classifier")
             throw new Exception("Claude Desktop API Key 模型、思考强度或分类器配置错误。");
+        if (CodexEffortMenu.Offered(models)) throw new Exception("Claude 的 Ultracode 不能触发 GPT 菜单适配。");
+        var gptRows = JsonNode.Parse("""
+            [
+                {"id":"safecode-codex-gpt-example","desktop_model_id":"safecode-claude-desktop/example",
+                 "supported_effort_levels":["high","max","ultra"]},
+                {"id":"safecode-codex-ultra-gpt-example","desktop_model_id":"safecode-claude-desktop-ultra/example"}
+            ]
+            """)!.AsArray();
+        var gpt = DesktopKeyAccess.ReadModelCatalog(gptRows).Models;
+        if (!CodexEffortMenu.Offered(gpt) || gpt.Count != 2 || (string?)gpt[0]!["maxEffort"] != "max"
+            || gpt[1]!["maxEffort"] is not null) throw new Exception("GPT 目录没有保留原生档位及独立 Ultra 路由。");
+        if (CodexEffortMenu.PrepareNativeModels(gpt,false).Count != 0 || gpt.Count != 2 ||
+            CodexEffortMenu.PrepareNativeModels(models,true).Count != 0 || models.Count != names.Length)
+            throw new Exception("原生开关合并误改了其他渠道或 Claude 目录。");
+        var store=gpt.DeepClone().AsArray();
+        var routes=CodexEffortMenu.PrepareNativeModels(store,true);
+        const string normal="safecode-claude-desktop/example", ultra="safecode-claude-desktop-ultra/example";
+        if (store.Count != 1 || (string?)store[0]!["name"] != normal || routes.Count != 1 ||
+            routes[normal] != ultra || CodexEffortMenu.PrepareNativeModels(store,true).Count != 0)
+            throw new Exception("原生开关未按当前 Key 提供的模型合并 Ultra 路由。");
+        foreach (string input in new[]
+        {
+            """{"messages":[{"model":"abc","content":"中文"}],"model":"safecode-claude-desktop/example","output_config":{"effort":"medium"}}""",
+            """{"model":"claude-sonnet","extra":{"model":"safecode-claude-desktop/example"}}""",
+            """{"model":"safecode-claude-desktop/other"}""",
+            """{"model":"safecode-claude-desktop/example","model":"another"}""",
+            """{"model":"safecode-claude-desktop/example","some":""",
+        })
+        {
+            using var raw=new MemoryStream(Encoding.UTF8.GetBytes(input));
+            using var routed=await CodexEffortMenu.RouteAsync(raw,0,normal,routes[normal],CancellationToken.None);
+            string expected=input.StartsWith("{\"messages\"",StringComparison.Ordinal) ? input.Replace(normal,ultra) : input;
+            if (!routed.CanSeek || routed.Position!=0 || routed.Length!=Encoding.UTF8.GetByteCount(expected) ||
+                await new StreamReader(routed).ReadToEndAsync()!=expected)
+                throw new Exception("原生 GPT 切换改动了无关请求或请求长度不匹配。");
+        }
+        gpt[1]!["name"] = "safecode-claude-desktop-ultra/other";
+        if (CodexEffortMenu.Offered(gpt) || CodexEffortMenu.PrepareNativeModels(gpt,true).Count!=0 || gpt.Count!=2)
+            throw new Exception("不应配对不同 GPT 的 Ultra 路由。");
+        if (typeof(DeploymentCatalog).Assembly.GetManifestResourceNames().Contains("SafeCode.CodexEffortMenu.mjs") ||
+            typeof(MacSelfTest).Assembly.GetManifestResourceNames().Contains("SafeCode.CodexEffortMenu.mjs"))
+            throw new Exception("Mac 客户端不应包含修改 Claude 菜单的脚本。");
         using(var transport=DesktopKeyAccess.RemoteHandler(new("https://gateway.example",new string('0',64),new string('a',43))))
             if(transport.UseProxy)throw new Exception("固定证书网关不应经过系统代理的 CONNECT 隧道。");
         foreach(var (status,body,expected) in new (HttpStatusCode,string,string)[]
@@ -964,12 +1052,18 @@ internal static class MacSelfTest
         await using var gateway=builder.Build();
         string model="claude-fixture";
         bool rejectCatalog=false;
+        object[]? storeCatalog=null;
         gateway.MapGet("/v1/cloudcli/models",(HttpRequest request)=>
             rejectCatalog||request.Query["catalog"]!="web"
                 ? Results.StatusCode(503)
-                : Results.Json(new {data=new[]{new {id=model}}}));
+                : Results.Json(new {data=storeCatalog ?? [new {id=model}]}));
         gateway.MapGet("/v1/models",()=>new {data=new[]{new {id="claude-fixture"}}});
-        gateway.MapPost("/v1/cloudcli/messages", () => Results.StatusCode(503));
+        gateway.MapPost("/v1/cloudcli/messages", async (HttpRequest request) =>
+        {
+            if (storeCatalog == null) return Results.StatusCode(503);
+            using var body=await JsonDocument.ParseAsync(request.Body);
+            return Results.Text(body.RootElement.GetProperty("model").GetString()!);
+        });
         var modeRequests=new System.Collections.Concurrent.ConcurrentQueue<string>();
         gateway.MapPost("/v1/cloudcli/messages/{mode}", (string mode) =>
         {
@@ -1145,6 +1239,68 @@ internal static class MacSelfTest
             {
                 client.DefaultRequestHeaders.Authorization=new("Bearer",bearer);
                 client.DefaultRequestHeaders.Add("x-claude-code-session-id",cliId.ToString("D"));
+                // Exercise the actual local relay with identical visible rows before
+                // and after the gateway withdraws the hidden route.
+                const string normal="safecode-claude-desktop/example", ultra="safecode-claude-desktop-ultra/example";
+                var basic=new { id="safecode-codex-gpt-example",desktop_model_id=normal,supported_effort_levels=new[]{"high","max"} };
+                storeCatalog=[new {id="opus"},new {id="claude-opus-5-5"},basic,
+                    new { id="safecode-codex-ultra/gpt-example",desktop_model_id=ultra }];
+                async Task CheckDiscovery(bool native)
+                {
+                    const string path="/v1/models?limit=1000";
+                    using var anonymous=new HttpClient {BaseAddress=endpoint};
+                    using var rejected=await anonymous.GetAsync(path,deadline.Token);
+                    if(rejected.StatusCode!=HttpStatusCode.Unauthorized)
+                        throw new Exception("未验证接入凭据就返回了模型介绍。");
+                    var profile=JsonNode.Parse(File.ReadAllBytes(savedProfile))!;
+                    var discovery=JsonNode.Parse(await client.GetStringAsync(path,deadline.Token))!;
+                    var rows=discovery["data"]!.AsArray();
+                    if((bool?)profile["modelDiscoveryEnabled"]!=true||rows.Count!=(native?2:3)||
+                       !rows.Select(m=>(string?)m!["id"]).SequenceEqual(profile["inferenceModels"]!.AsArray().Select(m=>(string?)m!["name"]))||
+                       (string?)discovery["first_id"]!="claude-opus-5-5"||rows[0]!["description"]!=null||
+                       (string?)discovery["last_id"]!=(native?normal:ultra)||(bool?)discovery["has_more"]!=false||
+                       rows.Skip(1).Any(m=>(string?)m!["description"]!="SafecodeAPI"))
+                        throw new Exception("桌面发现的模型、GPT 副标题或 Ultra 路由与当前 Key 不一致。");
+                }
+                async Task CheckModel(bool enabled,string sent,string expected)
+                {
+                    DesktopKeyAccess.WriteProfileFile(sessionFile,JsonSerializer.SerializeToUtf8Bytes(new
+                    {
+                        cliSessionId=cliId,permissionMode="auto",model=normal,sessionSettings=new {ultracode=enabled}
+                    }));
+                    using var result=await client.PostAsync("/v1/messages",new StringContent(
+                        JsonSerializer.Serialize(new { model=sent,output_config=new {effort="medium"} })),deadline.Token);
+                    if (!result.IsSuccessStatusCode || await result.Content.ReadAsStringAsync(deadline.Token)!=expected)
+                        throw new Exception("GPT 开关与当前客户端、会话模型或网关授权不一致。");
+                }
+                if (OperatingSystem.IsMacOS() && !access.UseNativeUltracode)
+                    throw new Exception("Mac 未默认使用原生 Ultracode 开关。");
+                if (access.UseNativeUltracode)
+                {
+                    await access.PrepareLaunchAsync(deadline.Token);
+                    await CheckModel(true,normal,ultra);
+                }
+                access.UseNativeUltracode=false;
+                await access.PrepareLaunchAsync(deadline.Token);
+                await CheckDiscovery(false);
+                await CheckModel(true,normal,normal);
+                access.UseNativeUltracode=true;
+                await access.PrepareLaunchAsync(deadline.Token);
+                await CheckDiscovery(true);
+                await CheckModel(true,normal,ultra);
+                await CheckModel(false,normal,normal);
+                await CheckModel(true,"safecode-ultracode/opus","safecode-ultracode/opus");
+                storeCatalog=[new {id="claude-opus-5-5"},basic];
+                await access.RefreshModelsAsync(deadline.Token);
+                await CheckDiscovery(true);
+                await CheckModel(true,normal,normal);
+                storeCatalog=null;
+                access.UseNativeUltracode=OperatingSystem.IsMacOS();
+                await access.PrepareLaunchAsync(deadline.Token);
+                if((bool?)JsonNode.Parse(File.ReadAllBytes(savedProfile))!["modelDiscoveryEnabled"]!=false)
+                    throw new Exception("撤回 GPT 后仍然启用了模型介绍。");
+                Console.WriteLine("DESKTOP_GPT_SUBTITLE_AUTH_AND_REFRESH_OK");
+                Console.WriteLine("NATIVE_ULTRACODE_SESSION_AND_CATALOG_REFRESH_OK");
                 async Task CheckStatus(int expected)
                 {
                     using var result=await client.PostAsync("/v1/messages",new StringContent("{}"),deadline.Token);

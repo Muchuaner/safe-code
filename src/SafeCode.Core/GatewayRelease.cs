@@ -75,7 +75,13 @@ internal static class GatewayRelease
             if (list.RootElement.GetArrayLength() < 100) break;
         }
 
-        var paths = bundled.Keys.ToDictionary(name => (name is "desktop_gateway.py" or "codex_bridge.zip" ? Remote : Directory) + name);
+        // Select the dashboard and server from one release tree, including for older protocol-v1 tags.
+        var paths = bundled.Keys.ToDictionary(name => name switch
+        {
+            "desktop_gateway.py" or "codex_bridge.zip" => Remote + name,
+            _ when name.StartsWith("web/", StringComparison.Ordinal) => name,
+            _ => Directory + name
+        });
         string supportedBridge = BlobHash(Convert.FromBase64String(bundled["codex_bridge.zip"]));
         foreach (var tag in tags.Values.Reverse())
         {

@@ -637,7 +637,9 @@ internal static class DesktopWebHistory
             if (alternate != null) yield return alternate;
         }
 
-        internal async Task<string?> ReadForSendAsync(Guid session, CancellationToken ct)
+        internal readonly record struct Selection(string Mode, string? UltracodeModel);
+
+        internal async Task<Selection?> ReadForSendAsync(Guid session, CancellationToken ct)
         {
             // Desktop can send the first prompt while its session metadata is still being saved.
             // Wait for that session's mode before forwarding the original request.
@@ -646,16 +648,18 @@ internal static class DesktopWebHistory
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    if (Read(session) is { } mode) return mode;
+                    if (ReadSelection(session) is { } mode) return mode;
                 }
                 catch (Exception error) when (error is IOException or JsonException) { }
                 await Task.Delay(delay,ct).ConfigureAwait(false);
             }
             ct.ThrowIfCancellationRequested();
-            return Read(session);
+            return ReadSelection(session);
         }
 
-        internal string? Read(Guid session)
+        internal string? Read(Guid session) => ReadSelection(session)?.Mode;
+
+        private Selection? ReadSelection(Guid session)
         {
             // A Windows package can have an account config beside its managed
             // profile while the matching native session is in LocalAppData.
@@ -664,7 +668,7 @@ internal static class DesktopWebHistory
             return ReadCowork(session);
         }
 
-        private string? ReadRoot(string root,Guid session,bool cowork = false)
+        private Selection? ReadRoot(string root,Guid session,bool cowork = false)
         {
             if (!Directory.Exists(root)) return null;
             var direct = Path.Combine(root,"local_"+session.ToString("D")+".json");
@@ -696,7 +700,7 @@ internal static class DesktopWebHistory
         private static string ChatRoot(string profile,string account,string organization) =>
             Path.Combine(profile,"local-agent-mode-sessions",account[..8],organization[..8]);
 
-        private string? ReadCowork(Guid session)
+        private Selection? ReadCowork(Guid session)
         {
             // Unified Claude stores local Chat sessions under short account and
             // organization directories. The origin record confirms the full organization.
@@ -737,9 +741,9 @@ internal static class DesktopWebHistory
                 string.Equals(Text(value,"sessionId"),name,StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool TryRead(string file,Guid session,out string? mode,bool cowork=false)
+        private static bool TryRead(string file,Guid session,out Selection mode,bool cowork=false)
         {
-            mode=null;
+            mode=default;
             if (!File.Exists(file)) return false;
             try
             {
@@ -748,9 +752,14 @@ internal static class DesktopWebHistory
                 using var record = JsonDocument.Parse(stream);
                 var value=record.RootElement;
                 if (!MatchesSession(value,file,session)) return false;
-                mode=Text(value,"permissionMode") ?? (cowork ? "cowork" : null);
-                if (mode == "manual") mode="default";
-                return !string.IsNullOrEmpty(mode);
+                var permission=Text(value,"permissionMode") ?? (cowork ? "cowork" : null);
+                if (string.IsNullOrEmpty(permission)) return false;
+                // Read both settings from the same Code session on every turn.
+                bool ultra=!cowork && value.TryGetProperty("sessionSettings",out var settings) &&
+                    settings.ValueKind==JsonValueKind.Object && settings.TryGetProperty("ultracode",out var enabled) &&
+                    enabled.ValueKind==JsonValueKind.True;
+                mode=new Selection(permission=="manual" ? "default" : permission,ultra ? Text(value,"model") : null);
+                return true;
             }
             catch (FileNotFoundException) { return false; }
         }

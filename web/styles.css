@@ -999,8 +999,8 @@ small {
 
 /* ---------- 7. API 接入 ---------- */
 .window.api-window {
-  width: 660px;
-  height: 495px;
+  width: min(720px, 100vw);
+  height: min(780px, 100vh);
 }
 .api-access {
   gap: 12px;
@@ -1437,7 +1437,8 @@ html:not(.native-client) .window.wide:has(#workspace-screen[data-phase="failed"]
     background-color 0.15s,
     color 0.15s;
 }
-.mode-button svg {
+.mode-button svg,
+#desktop-key-workspace svg {
   width: 17px;
   height: 17px;
   fill: none;
@@ -1487,7 +1488,8 @@ html:not(.native-client) .window.wide:has(#workspace-screen[data-phase="failed"]
 #desktop-key-workspace {
   justify-content: flex-start;
   height: 28px;
-  padding: 0 10px 0 37px;
+  padding: 0 10px;
+  gap: 10px;
   font-size: 12.5px;
 }
 
@@ -1948,6 +1950,7 @@ html:not(.native-client) .window.wide:has(#workspace-screen[data-phase="failed"]
 
 /* 8.4 维护模式：远程访问、服务器服务、本机接入三组 */
 .maintenance-cards {
+  --action-width: 100px;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
@@ -1994,113 +1997,19 @@ html:not(.native-client) .window.wide:has(#workspace-screen[data-phase="failed"]
   object-fit: contain;
 }
 
-/* 启动卡片 */
+/* 远程访问整行可点击，凭据与分辨率按钮始终独立。 */
 .maintenance-card {
   position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  min-width: 0;
-  min-height: 118px;
-  padding: 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-card);
-  color: var(--text);
-  text-align: left;
-  transition:
-    border-color 0.15s,
-    box-shadow 0.15s;
 }
-button.maintenance-card:hover:not(:disabled),
-.desktop-card:has(#desktop-card:hover:not(:disabled)) {
-  border-color: #c9c9c9;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.07);
-}
-.maintenance-card h3 {
-  margin-top: 10px;
-  font-size: 13px;
-  font-weight: 600;
-}
-.maintenance-card p {
-  margin-top: 2px;
-  color: var(--text-3);
-  font-size: 12px;
-  line-height: 1.5;
-}
-.card-cta {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-top: auto;
-  padding-top: 10px;
-  color: var(--brand);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-.card-cta::after {
-  content: "";
-  width: 12px;
-  height: 12px;
-  background: currentColor;
-  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m6 3.5 4.5 4.5L6 12.5' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
-    center / contain no-repeat;
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m6 3.5 4.5 4.5L6 12.5' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
-    center / contain no-repeat;
-  transition: transform 0.15s;
-}
-button.maintenance-card:hover .card-cta::after,
-#desktop-card:hover::after {
-  transform: translateX(2px);
-}
-/* 远程桌面：「打开桌面」覆盖整张卡片，其余按钮浮在上层。 */
-.desktop-card-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 4px;
-  width: 100%;
-  margin-top: auto;
-  padding-top: 10px;
-}
-.desktop-card-actions #desktop-card {
-  min-height: 0;
-  margin-right: auto;
-  padding: 0;
-}
-.desktop-card-actions #desktop-card:hover {
-  background: none;
-}
-.desktop-card-actions #desktop-card::before {
+.maintenance-card .card-cta::before {
   content: "";
   position: absolute;
   inset: 0;
   border-radius: var(--radius-lg);
 }
-.desktop-card-actions #desktop-card:focus-visible {
-  outline: none;
-}
-.desktop-card-actions #desktop-card:focus-visible::before {
-  outline: 2px solid var(--brand);
-  outline-offset: 2px;
-}
-.desktop-card-actions > button:not(#desktop-card) {
+.maintenance-card .deploy-button:not(.card-cta) {
   position: relative;
   z-index: 1;
-  min-height: 22px;
-  margin-right: -4px;
-  padding: 0 4px;
-  color: var(--text-3);
-  font-size: 12px;
-  font-weight: 400;
-}
-.desktop-card-actions > button:not(#desktop-card):hover:not(:disabled) {
-  background: var(--surface-muted);
-  color: var(--text);
-}
-.desktop-card-actions #desktop-card.card-cta {
-  padding-top: 0;
 }
 
 /* 服务与接入行 */
@@ -2164,22 +2073,34 @@ button.maintenance-card:hover .card-cta::after,
   color: var(--brand) !important;
   text-decoration: underline;
 }
+/* 所有操作从右向左按同一列宽排布，CloudCLI 的四个按钮分两行。 */
 .advanced-actions,
 .host-card-actions,
 .bridge-card-actions {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: var(--action-width);
   gap: 6px;
-  flex-shrink: 0;
-}
-.advanced-card .deploy-button {
-  height: 28px;
-  padding: 0 10px;
-  font-size: 12px;
+  flex: none;
 }
 .cloud-card .advanced-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-flow: row;
+  grid-template-columns: repeat(2, var(--action-width));
+}
+.advanced-card .deploy-button {
+  width: 100%;
+  height: 28px;
+  padding: 0;
+  font-size: 12px;
+}
+@media (max-width: 785px) {
+  .unified-maintenance-cards .advanced-card {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .advanced-copy { min-width: min(100%, 190px); }
+  .desktop-card .advanced-actions { grid-auto-columns: min(100px, 26vw); }
 }
 
 /* 8.5 状态栏 */
@@ -2640,6 +2561,25 @@ dialog > .titlebar .close svg {
 #cloud-remote-dialog {
   width: 460px;
 }
+#codex-login-url {
+  display: block;
+  width: 100%;
+  height: 96px;
+  resize: none;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: 12px/1.55 var(--mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#codex-login-instructions .config-description { margin-top: 0; overflow-wrap: anywhere; }
+#codex-login-instructions .dialog-hint { margin: 10px 0; }
+#codex-login-status { font-size: 13px; line-height: 1.65; color: var(--brand); }
+#codex-login-status[data-failed] { color: var(--danger); }
 .danger-note {
   padding: 11px 13px;
   border: 1px solid var(--danger-line);
@@ -3580,6 +3520,32 @@ dialog > .titlebar .close svg {
 #server-switch-list li + li {
   border-top: 1px solid var(--line-soft);
 }
+#server-switch-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+}
+.server-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  grid-column: 1 / -1;
+  padding: 0 0 10px 8px;
+}
+.server-note input {
+  min-width: 0;
+  flex: 1;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+#server-switch-list .deploy-button {
+  width: 52px;
+  height: 28px;
+  padding: 0;
+  font-size: 12px;
+}
 .server-option {
   display: flex;
   align-items: center;
@@ -3596,6 +3562,7 @@ dialog > .titlebar .close svg {
 }
 .server-option > span:first-child {
   min-width: 0;
+  flex: 1;
 }
 .server-option strong,
 .server-option small {
@@ -3607,6 +3574,12 @@ dialog > .titlebar .close svg {
   font-size: 13.5px;
   font-weight: 600;
 }
+.server-option strong.has-note {
+  font-family: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
 .server-option small {
   margin-top: 2px;
   color: var(--text-3);
@@ -3614,6 +3587,7 @@ dialog > .titlebar .close svg {
 }
 .server-option:enabled::after {
   content: "";
+  flex: none;
   width: 7px;
   height: 7px;
   margin-right: 5px;

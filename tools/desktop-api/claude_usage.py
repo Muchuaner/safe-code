@@ -84,3 +84,47 @@ def plugin_subscription(web_request):
     if stale:
         result['reason'] = 'Claude Usage 暂未刷新，正在显示上次查询的额度。'
     return result
+
+
+def codex_subscription(web_request):
+    """Read only the account's Codex plan, never activity, credentials or other buckets."""
+    from desktop_gateway import CloudCliError, CloudCliWebAuthorizationError
+    try:
+        registry = web_request('GET', '/api/plugins', timeout=4)
+        plugins = registry.get('plugins') if isinstance(registry, dict) else None
+        plugin = next((p for p in plugins if isinstance(p, dict) and p.get('name') == 'codex-usage'),
+                      None) if isinstance(plugins, list) else None
+        if not plugin or plugin.get('enabled') is False:
+            raise PluginUsageUnavailable('codex_usage_plugin_missing', '请在 CloudCLI 中安装并启用 Codex Usage 插件。')
+        data = web_request('GET', '/api/plugins/codex-usage/rpc/rate-limits', timeout=10, response_limit=65536)
+    except CloudCliWebAuthorizationError:
+        raise PluginUsageUnavailable('codex_usage_authorization', '请检查 CloudCLI 网页授权和 Codex 登录状态后重试。') from None
+    except CloudCliError as error:
+        if error.status == 429:
+            raise PluginUsageUnavailable('codex_usage_rate_limited', 'Codex 用量查询暂时受限，请稍后刷新。', True) from None
+        raise PluginUsageUnavailable('codex_usage_unavailable', 'Codex Usage 暂时无法读取额度，请检查 Codex 登录后重试。', True) from None
+    limits = data.get('limits') if isinstance(data, dict) else None
+    windows = {}
+    now = int(time.time())
+    for limit in limits if isinstance(limits, list) else ():
+        if not isinstance(limit, dict) or limit.get('id') != 'codex' or not isinstance(limit.get('windows'), list):
+            continue
+        for row in limit['windows']:
+            if not isinstance(row, dict):
+                continue
+            minutes, used = row.get('windowDurationMins'), row.get('usedPercent')
+            if minutes not in (300, 10080) or type(used) not in (float, int) or not 0 <= used <= 100:
+                continue
+            value = {'used': used}
+            if row.get('resetsAt') is not None:
+                try:
+                    stamp = datetime.fromisoformat(row['resetsAt'].replace('Z', '+00:00'))
+                    if stamp.tzinfo is None or stamp.timestamp() <= now:
+                        continue
+                    value['resets_at'] = int(stamp.timestamp())
+                except (AttributeError, ValueError, TypeError, OverflowError, OSError):
+                    continue
+            windows['five_hour' if minutes == 300 else 'seven_day'] = value
+    if not windows:
+        raise PluginUsageUnavailable('codex_usage_no_windows', 'Codex Usage 未返回有效额度，请确认订阅状态后刷新。')
+    return {'state': 'available', 'source': PLUGIN_SOURCE, 'windows': windows, 'sampled_at': now}

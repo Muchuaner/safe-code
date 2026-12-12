@@ -32,9 +32,15 @@ window.chrome = {webview:{postMessage({id,op,args}) {
   if(op === 'notice.state') result = {accepted:true};
   if(op === 'services.preferences') result = {enabled:false,diagnosticsEnabled:false,confirmed:true};
   if(op === 'login.servers') {
-    result = window.saved;
+    result = structuredClone(window.saved);
     if(window.holdList) { window.finishList = reply; return; }
   }
+  if(op==='login.note'){
+    const match=window.saved.find(p=>p.host===args.host&&p.username===args.username&&p.port===args.port);
+    if(!match||window.failNote)error='无法保存';
+    else result=match.note=args.note;
+  }
+  if(op==='codexLogin.status')result='signedIn';
   if(op === 'connection.disconnect') {
     if(window.failDisconnect) error = '请先安全卸载目录，再切换服务器。';
     else window.adminHost = null;
@@ -43,10 +49,13 @@ window.chrome = {webview:{postMessage({id,op,args}) {
     window.finishConnect = issue => {
       if(issue) {error = issue; reply();return;}
       const server = {hostname:args.port === 2222 ? 'atlas-build' : args.username === 'ops' ? 'studio-dev' : 'atlas-dev',
-        osId:'ubuntu',osVersion:'24.04',username:args.username,assignedIps:[args.host],observedEgressIp:args.host,
+        osId:'ubuntu',osVersion:'24.04',username:args.username,assignedIps:[args.host],observedEgressIp:'8.8.4.4',
         systemLocale:'en_US.UTF-8',timezone:'America/New_York',statuses:{account:true,localization:true}};
       window.adminHost=args.host;
-      result={server};reply();
+      const match=window.saved.find(p=>p.host===args.host&&p.username===args.username&&p.port===args.port);
+      const reused=!!args.savedProfile&&!!match?.connected;
+      if(match)match.connected=true;
+      result={server,reused};reply();
     };
     if(!window.holdConnect)window.finishConnect(window.connectError);
     return;
@@ -56,7 +65,7 @@ window.chrome = {webview:{postMessage({id,op,args}) {
   if(op==='metrics')result={latencyMs:32,lossPercent:0};
   if(op==='desktop.resolution.get')result={width:1280,height:800};
   if(op==='safeCodeApi.publicStatus')result=window.gatewayFixture??null;
-  if(op==='ip.info')result={location:'美国 · 洛杉矶',city:'Los Angeles',regionCode:'us',score:86,geoSource:'fixture'};
+  if(op==='ip.info')result={location:'韩国 · Gwacheon-si (Gwacheon-daero)',city:'Gwacheon-si',regionCode:'kr',score:86,geoSource:'fixture'};
   if(op==='environment.assess')result={riskScore:18,level:'low',message:'低风险'};
   if(op==='desktopKey.enable') window.apiKey={configured:true,running:true,gatewayConnected:true,
     deviceAlias:window.__safeCodePlatform+'-fixture',startedAt:Date.now()-433000};
@@ -67,8 +76,8 @@ window.chrome = {webview:{postMessage({id,op,args}) {
     result=window.apiKey;
   }
   if(op==='desktopKey.status'||op==='desktopKey.enable')result=window.apiKey??{configured:false,running:false};
-  if(op==='desktopKey.dashboardBalance')result={remainingNanos:98900000000,usedNanos:1100000000,
-    snapshotId:'usage-fixture',subscription:window.apiSubscription,models:[{model:'claude-sonnet',input:18500,output:1300,cacheRead:6200,cacheWrite:0,costNanos:1100000000,unpricedTokens:0}]};
+  if(op==='desktopKey.dashboardBalance')result={remainingNanos:window.apiModels?98786400000:98900000000,usedNanos:window.apiModels?1213600000:1100000000,
+    snapshotId:'usage-fixture',subscription:window.apiSubscription,models:window.apiModels??[{model:'claude-sonnet',input:18500,output:1300,cacheRead:6200,cacheWrite:0,costNanos:1100000000,unpricedTokens:0}]};
   if(op==='window.gateway.open'&&args.fromApiAccess) {
     if(!window.adminHost)error='请通过「服务器模式」登录签发当前 Key 的服务器，再回到 API 接入打开网关管理。';
     else if(window.adminHost!==window.issuer)error='当前服务器与正在使用的 Key 不匹配。';
@@ -150,6 +159,33 @@ def check_api_shortcuts(page, platform, capture):
     page.locator('#api-usage-refresh').click()
     expect(quota.locator('[data-limit="five_hour"]')).to_have_text('97%')
     assert page.evaluate("calls.some(call=>call.op==='desktopKey.dashboardBalance'&&call.args.refreshSubscription===true)")
+
+    page.evaluate("""window.apiModels = [
+      ...['6.3-astra','6.2-astra','6.2-sol','6.1-terra','6.1-sol','6-astra','6-sol','6-luna','5.6-luna']
+        .map(name=>'safecode-codex-gpt-'+name),
+      ...['fable-5-2','fable-5-1','fable-5','opus-5-5','opus-5','opus-4-8','sonnet-5-5','sonnet-5',
+          'sonnet-4-6','haiku-5-5','haiku-4-5'].map(name=>'claude-'+name)
+    ].map((model,i) => ({model, input:i?0:146000, output:i?0:1100, cacheRead:i?0:4000,
+       cacheWrite:0, costNanos:i?0:1213600000, unpricedTokens:0}))""")
+    page.locator('#api-usage-refresh').click()
+    expect(page.locator('#api-models tr')).to_have_count(20)
+    expect(page.locator('#api-models tr').first).to_contain_text('$1.2136')
+    height = 780 if platform == 'windows' else 740
+    page.set_viewport_size({'width':720, 'height':height})
+    rows = page.locator('#api-usage-content')
+    assert rows.evaluate("""e=>e.querySelector('tbody tr:nth-child(9)').getBoundingClientRect().bottom
+        <= e.getBoundingClientRect().bottom""")
+    capture('api-usage-default')
+    for width, h in [(720,height), (660,535 if platform == 'windows' else 495)]:
+        page.set_viewport_size({'width':width, 'height':h})
+        assert rows.evaluate("""e=>{
+          e.scrollTop = e.scrollHeight;
+          const r=e.getBoundingClientRect(), last=e.querySelector('tbody tr:last-child').getBoundingClientRect();
+          const footer=document.querySelector('.api-actions').getBoundingClientRect();
+          return last.bottom<=r.bottom+1 && last.top>=e.querySelector('thead th').getBoundingClientRect().bottom-1
+             && r.bottom<=footer.top && footer.bottom<=innerHeight && e.scrollWidth===e.clientWidth;
+        }"""), (platform,width,h)
+    capture('api-usage-minimum')
 
     page.locator('#api-server-mode').click()
     page.locator('#disconnect-server').click()
@@ -297,10 +333,12 @@ def run(evidence=None):
             page.evaluate("window.motion=[];const animate=Element.prototype.animate;Element.prototype.animate=function(k,o){motion.push({step:this.classList.contains('step'),delay:o.delay,origin:k[0].transform});return animate.call(this,k,o);};finishConnect()")
             expect(page.locator('#workspace-hostname')).to_have_text('atlas-dev')
             expect(page.locator('#switch-server')).to_be_visible()
+            expect(page.locator('#ip-location')).to_have_text('韩国')
+            expect(page.locator('#ip-location')).to_have_attribute('title','韩国 · Gwacheon-si (Gwacheon-daero)')
             page.wait_for_function("calls.some(m=>m.op==='metrics')")
             steps = page.evaluate("motion.filter(m=>m.step)")
             if platform == 'windows':
-                assert len(steps)==7 and steps[0]['delay'] < steps[-1]['delay'] and steps[0]['origin']=='translateX(-14px)'
+                assert len(steps)==8 and steps[0]['delay'] < steps[-1]['delay'] and steps[0]['origin']=='translateX(-14px)'
             else:
                 assert not page.evaluate('motion')
             page.wait_for_timeout(490)
@@ -326,7 +364,27 @@ def run(evidence=None):
                 set_readings(previous)
             page.locator('#maintenance-mode').click()
             page.wait_for_timeout(460)
+            for width in (900,820):
+                page.set_viewport_size({'width':width,'height':720 if platform=='windows' else 680})
+                assert page.evaluate("""() => {
+                    const rows=[...document.querySelectorAll('.advanced-card')];
+                    const box=e=>e.getBoundingClientRect();
+                    const right=box(document.querySelector('#desktop-resolution')).right;
+                    const keys=['#deployment-mode','#maintenance-mode','#desktop-key-workspace'];
+                    const icons=keys.map(s=>box(document.querySelector(s+' svg')));
+                    return icons.every(r=>r.width===icons[0].width&&r.left===icons[0].left)&&rows.every(row=>{
+                      const buttons=[...row.querySelectorAll('.deploy-button:not([hidden])')];
+                      return buttons.every(button=>{
+                        const r=box(button);
+                        return r.width===100&&r.height===28&&Math.abs((right-r.right)/106-Math.round((right-r.right)/106))<0.01
+                          &&button.scrollWidth<=button.clientWidth&&r.left>=box(row.querySelector('.advanced-copy')).right;
+                      });
+                    });
+                }""")
             capture('maintenance')
+            page.locator('#bridge-manage').scroll_into_view_if_needed()
+            capture('service-actions')
+            page.locator('.desktop-card').scroll_into_view_if_needed()
             title=page.locator('.desktop-card h3').bounding_box()
             page.mouse.click(title['x']+title['width']/2,title['y']+title['height']/2)
             assert page.evaluate("calls.some(m=>m.op==='desktop')")
@@ -337,6 +395,19 @@ def run(evidence=None):
             page.locator('#switch-server').click()
             expect(awaitable.locator('.server-option')).to_have_count(3)
             expect(awaitable.locator('.server-option').first).to_be_disabled()
+            first_note=awaitable.locator('.edit-server-note').first
+            edit=awaitable.locator('.server-note input')
+            first_note.click()
+            edit.fill('西海岸 · 自用')
+            capture('edit-note')
+            edit.press('Enter')
+            expect(awaitable.locator('.server-option').first).to_contain_text('西海岸 · 自用')
+            assert page.evaluate("window.saved[0].note==='西海岸 · 自用' && saved[1].note===undefined && !('password' in calls.find(c=>c.op==='login.note').args)")
+            first_note.click()
+            edit.fill('不应保存')
+            edit.press('Escape')
+            expect(edit).to_have_count(0)
+            expect(awaitable).to_be_visible()
             capture('picker')
             page.keyboard.press('Escape')
             expect(awaitable).to_be_hidden()
@@ -374,6 +445,34 @@ def run(evidence=None):
                 page.set_viewport_size({'width':820,'height':700})
             args=page.evaluate("calls.filter(m=>m.op==='connect').at(-1).args")
             assert args['savedProfile'] and 'password' not in args and args['port']==2222
+            expect(page.locator('#disconnect-server svg')).to_have_count(1)
+            page.locator('#switch-server').click()
+            expect(awaitable.locator('.server-option').nth(1)).to_contain_text('已连接')
+            expect(awaitable.locator('.server-option').nth(1)).to_contain_text('西海岸 · 自用')
+            capture('connected')
+            page.evaluate("""window.holdConnect=true;window.startFast=calls.length;
+                window.observed=[]; window.apiKey={configured:true,running:true,gatewayConnected:true,startedAt:1234};
+                new MutationObserver(()=>observed.push(document.querySelector('#workspace-screen').dataset.phase))
+                    .observe(document.querySelector('#workspace-screen'),{attributes:true,attributeFilter:['data-phase']})""")
+            awaitable.locator('.server-option').nth(1).click()
+            page.wait_for_function("calls.slice(startFast).some(c=>c.op==='connect')")
+            expect(page.locator('#connection-progress')).to_be_hidden()
+            page.evaluate('finishConnect();window.holdConnect=false')
+            expect(page.locator('#workspace-hostname')).to_have_text('atlas-dev')
+            page.wait_for_function("calls.slice(startFast).some(c=>c.op==='inspect')")
+            assert page.evaluate("""!observed.includes('connecting') && apiKey.running && apiKey.startedAt===1234 &&
+                !calls.slice(startFast).some(c=>['window.resize','desktopKey.disable','desktopKey.enable','desktopKey.mode'].includes(c.op))""")
+            page.evaluate("window.apiKey=null")
+            page.locator('#switch-server').click()
+            first_note.click()
+            edit.fill('')
+            page.evaluate('window.failNote=true')
+            edit.press('Enter')
+            expect(page.locator('#server-switch-status')).to_contain_text('保存失败')
+            page.evaluate('window.failNote=false')
+            edit.press('Enter')
+            expect(awaitable.locator('.server-option strong').first).to_have_text('192.0.2.18')
+            page.keyboard.press('Escape')
             page.locator('#switch-server').click()
             awaitable.locator('.server-option').filter(has_text='198.51.100.24').click()
             expect(page.locator('#workspace-hostname')).to_have_text('studio-dev')

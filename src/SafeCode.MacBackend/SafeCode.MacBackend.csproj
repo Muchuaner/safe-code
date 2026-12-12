@@ -12,4 +12,5 @@
   <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App" /><Compile Include="../Shared/DeviceReturnPath.cs" Link="DeviceReturnPath.cs" /><Compile Include="../Shared/DesktopKeyAccess.cs" Link="DesktopKeyAccess.cs" /><Compile Include="../Shared/DesktopWebHistory.cs" Link="DesktopWebHistory.cs" /><Compile Include="../Shared/DesktopPlanReview.cs" Link="DesktopPlanReview.cs" /><Compile Include="../Shared/DesktopLegacyHistory.cs" Link="DesktopLegacyHistory.cs" /><Compile Include="../Shared/GatewayDiagnostic.cs" Link="GatewayDiagnostic.cs" /><Compile Include="../Shared/SavedLoginStore.cs" Link="SavedLoginStore.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../Shared/RdpResizePreferences.cs" Link="RdpResizePreferences.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../Shared/ClaudeDesktopLanguage.cs" Link="ClaudeDesktopLanguage.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../Shared/CodexEffortMenu.cs" Link="CodexEffortMenu.cs" /></ItemGroup>
 </Project>

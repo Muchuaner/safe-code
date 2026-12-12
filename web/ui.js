@@ -7,7 +7,7 @@
   const tones = [
     ["warn", /失败|异常|错误|需要|不可用|待检查|部分锁定|暂停|阻断|过期|开发模式/],
     ["busy", /中…|中\.\.\.|正在|检测中|安装中|部署中|启动中|连接中|重连中|读取中/],
-    ["ok", /已就绪|已安装|已启用|已启动|已连接|已锁定|运行中|守护中|已开启/],
+    ["ok", /已就绪|已安装|已启用|已启动|已连接|已登录|已锁定|运行中|守护中|已开启/],
   ];
   const toneOf = (text) => (tones.find(([, pattern]) => pattern.test(text)) || ["neutral"])[0];
   const watch = (element, update) => {
@@ -23,7 +23,7 @@
     watch(button, () => button.toggleAttribute("data-redundant", pattern.test(button.textContent.trim())));
   }
 
-  // 导航中的部署进度与页脚「N / 7 已完成」保持一致。
+  // 导航中的部署进度与页脚「完成数 / 总数」保持一致。
   const status = document.getElementById("overall-status");
   const navBadge = document.querySelector("[data-deploy-progress]");
   if (status && navBadge)

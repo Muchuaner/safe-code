@@ -12,7 +12,7 @@ import ssl
 import threading
 import time
 
-from desktop_gateway import GatewayError
+from desktop_gateway import GatewayError, canonical_gateway_model, codex_model
 from gateway_directory import DirectoryError, premium_request
 from pricing import TOKEN_FIELDS, estimate, usage_price
 
@@ -32,13 +32,16 @@ def premium_notice():
 
 
 class KeyRegistry:
-    def __init__(self, root):
+    def __init__(self, root, *, legacy_codex_key=None):
         self.root = root
         self.path = root / 'gateway.sqlite3'
         with self.connect() as db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS premium_receipts (event TEXT PRIMARY KEY, feature TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS codex_binding (
+                    slot INTEGER PRIMARY KEY CHECK(slot=1), key_id TEXT
+                );
                 CREATE TABLE IF NOT EXISTS keys (
                     id TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '', rpm INTEGER NOT NULL DEFAULT 0,
                     created INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
@@ -48,6 +51,10 @@ class KeyRegistry:
                     failures INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,
                     cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, last_used INTEGER NOT NULL,
                     PRIMARY KEY (key_id, model)
+                );
+                CREATE TABLE IF NOT EXISTS codex_billed_counts (
+                    key_id TEXT NOT NULL, model TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,
+                    cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, PRIMARY KEY (key_id, model)
                 );
                 CREATE TABLE IF NOT EXISTS request_log (
                     id INTEGER PRIMARY KEY, key_id TEXT NOT NULL, model TEXT NOT NULL,
@@ -69,6 +76,9 @@ class KeyRegistry:
                 );
             """)
             db.execute('BEGIN IMMEDIATE')
+            # A cleared slot must stay cleared on restart, even with the old config.json in place.
+            if isinstance(legacy_codex_key, str) and KEY_ID.fullmatch(legacy_codex_key):
+                db.execute('INSERT OR IGNORE INTO codex_binding VALUES(1,?)', (legacy_codex_key,))
             columns = {row['name'] for row in db.execute('PRAGMA table_info(keys)')}
             for column, kind in (('budget_nanos', 'INTEGER'), ('expires_at', 'INTEGER'), ('allowed_models', 'TEXT'),
                                  ('project_bindings', 'TEXT'), ('developer_mode', 'INTEGER NOT NULL DEFAULT 0'),
@@ -80,12 +90,40 @@ class KeyRegistry:
                 db.execute('ALTER TABLE usage ADD COLUMN unpriced_tokens INTEGER NOT NULL DEFAULT 0')
                 for key, model, *tokens in db.execute(
                         'SELECT key_id,model,input,output,cache_read,cache_write FROM usage').fetchall():
-                    cost, unpriced = estimate(model, tokens, historical=True)
+                    cost, unpriced = estimate(canonical_gateway_model(model), tokens, historical=True)
                     db.execute('UPDATE usage SET cost_nanos=?,unpriced_tokens=? WHERE key_id=? AND model=?',
                                (cost, unpriced, key, model))
+                    if cost and codex_model(model):
+                        self._mark_codex_billed(db, key, model)
+            self._backfill_codex(db)
             db.executemany('INSERT OR IGNORE INTO keys(id,created) VALUES(?,?)',
                            [(p.name, int(p.stat().st_mtime)) for p in (root/'keys').iterdir()
                             if KEY_ID.fullmatch(p.name) and p.is_file()])
+
+    @staticmethod
+    def _mark_codex_billed(db, key, model):
+        # An older gateway may add new unpriced counts after a rollback. Keep its
+        # usage schema unchanged and remember exactly which buckets were settled.
+        db.execute("""INSERT OR REPLACE INTO codex_billed_counts
+                      SELECT key_id,model,input,output,cache_read,cache_write FROM usage
+                      WHERE key_id=? AND model=? AND unpriced_tokens=0""", (key, model))
+
+    def _backfill_codex(self, db):
+        rows = db.execute("""
+            SELECT u.key_id,u.model,u.unpriced_tokens,u.input-COALESCE(b.input,0),
+                   u.output-COALESCE(b.output,0),u.cache_read-COALESCE(b.cache_read,0),
+                   u.cache_write-COALESCE(b.cache_write,0)
+            FROM usage u LEFT JOIN codex_billed_counts b USING(key_id,model)
+            WHERE u.unpriced_tokens>0 AND (u.cost_nanos=0 OR b.key_id IS NOT NULL)
+        """).fetchall()
+        for key, model, pending, *delta in rows:
+            if not (codex_model(model) or model.startswith('gpt-')) or min(delta) < 0 or sum(delta) != pending:
+                continue
+            cost, unpriced = estimate(canonical_gateway_model(model), delta, historical=True)
+            if not unpriced:
+                db.execute('UPDATE usage SET cost_nanos=cost_nanos+?,unpriced_tokens=0 WHERE key_id=? AND model=?',
+                           (cost, key, model))
+                self._mark_codex_billed(db, key, model)
 
     @contextmanager
     def connect(self):
@@ -154,6 +192,22 @@ class KeyRegistry:
         with self.connect() as db:
             db.execute('INSERT OR IGNORE INTO keys(id,note,rpm,created,budget_nanos) VALUES(?,?,?,?,?)',
                        (key_id, note, rpm, int(time.time()), budget_nanos))
+
+    def codex_owner(self):
+        with self.connect() as db:
+            row = db.execute('SELECT key_id FROM codex_binding WHERE slot=1').fetchone()
+        return row['key_id'] if row else None
+
+    def codex_allowed(self, key_id):
+        policy = self.active_policy(key_id)
+        return policy is not None and (policy['allowed_models'] is None or
+            any(map(codex_model, json.loads(policy['allowed_models']))))
+
+    @staticmethod
+    def remove_legacy_binding(db, key_id):
+        # Retain pre-120 metadata for rollback only. Never grant developer,
+        # raw prompt or project permissions when allowing a GPT model.
+        db.execute('UPDATE codex_binding SET key_id=NULL WHERE key_id=?', (key_id,))
 
     def issue(self, key_id, note='', rpm=0, budget_nanos=None, *,
               expires_at=None, allowed_models=None, project_bindings=None, developer_mode=False, raw_messages=False):
@@ -259,11 +313,14 @@ class KeyRegistry:
                         'SELECT developer_mode FROM keys WHERE id=?', (key_id,)).fetchone()[0]:
                     raise ValueError('请先启用开发者模式。')
                 db.execute('UPDATE keys SET raw_messages=0 WHERE id=? AND developer_mode=0', (key_id,))
+            if developer_mode is False:
+                self.remove_legacy_binding(db, key_id)
 
     def revoke(self, key_id):
         with self.connect() as db:
             if not db.execute('UPDATE keys SET revoked=1 WHERE id=?', (key_id,)).rowcount:
                 raise ValueError('找不到该 Key。')
+            self.remove_legacy_binding(db, key_id)
             (self.root/'keys'/key_id).unlink(missing_ok=True)
 
     def delete(self, key_id):
@@ -271,17 +328,26 @@ class KeyRegistry:
             db.execute('BEGIN IMMEDIATE')
             if self.has_marker(key_id):
                 raise ValueError('请先撤销密钥，再彻底删除。')
+            self.remove_legacy_binding(db, key_id)
             db.execute('DELETE FROM request_log WHERE key_id=?', (key_id,))
             db.execute('DELETE FROM usage WHERE key_id=?', (key_id,))
+            db.execute('DELETE FROM codex_billed_counts WHERE key_id=?', (key_id,))
             db.execute('DELETE FROM live_usage_receipts WHERE key_id=?', (key_id,))
             db.execute('DELETE FROM keys WHERE id=?', (key_id,))
 
-    def record(self, key_id, model, failed, tokens, *, request=None, metered_tokens=0):
+    def record(self, key_id, model, failed, tokens, *, request=None, metered_tokens=0, codex_calls=None):
+        model = canonical_gateway_model(model)
         counts = [tokens.get(k, 0) for k in TOKEN_FIELDS]
-        cost, unpriced = usage_price(model, tokens)
+        if codex_calls and codex_model(model) and list(map(sum, zip(*codex_calls))) == counts:
+            # A single Desktop turn can contain several differently sized model requests.
+            cost, unpriced = map(sum, zip(*(estimate(model, call) for call in codex_calls)))
+        else:
+            cost, unpriced = usage_price(model, tokens)
         now = int(time.time())
         with self.connect() as db:
             self._upsert_usage(db, key_id, model, 1, int(failed), counts, now, cost, unpriced)
+            if cost and (codex_model(model) or model.startswith('gpt-')):
+                self._mark_codex_billed(db, key_id, model)
             if request is not None:
                 self._insert_request(db, key_id, now, request, sum(counts) + metered_tokens)
 

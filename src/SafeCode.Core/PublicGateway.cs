@@ -19,7 +19,7 @@ public sealed partial class SshSession
     private bool publicGatewayEnabled;
     private Task? gatewayHeartbeat;
     private JsonObject? gatewaySubscription;
-    private sealed record GatewayVersionSample(int? Revision, long At);
+    private sealed record GatewayVersionSample(int? Revision, long At, bool ComponentsOutdated = false);
     private GatewayVersionSample? gatewayVersion;
 
     public static bool CanResumePublicGateway(string directory, ConnectionSettings settings)
@@ -52,7 +52,7 @@ public sealed partial class SshSession
 
     public async Task<JsonElement> ReadPublicGatewayAsync(bool runtime, CancellationToken ct)
     {
-        var status = await RequestGatewayAsync(new { action = "public_status", runtime }, ct, remember: true);
+        var status = await RequestGatewayAsync(new { action = "public_status", runtime, bundledGatewayRevision = BundledGatewayRevision.Value }, ct, remember: true);
         var value = JsonNode.Parse(status.GetRawText())!.AsObject();
         gatewayVersion = SampleGatewayVersion(status);
         value["bundledGatewayRevision"] = BundledGatewayRevision.Value;
@@ -79,7 +79,8 @@ public sealed partial class SshSession
 
     private static GatewayVersionSample SampleGatewayVersion(JsonElement status) =>
         new(status.TryGetProperty("gatewayRevision", out var revision) && revision.ValueKind == JsonValueKind.Number
-            && revision.TryGetInt32(out var number) && number > 0 ? number : null, Environment.TickCount64);
+            && revision.TryGetInt32(out var number) && number > 0 ? number : null, Environment.TickCount64,
+            status.TryGetProperty("gatewayComponentsOutdated", out var flag) && flag.ValueKind == JsonValueKind.True);
 
     private async Task<JsonElement> WithGatewayOverviewAsync(JsonElement result, bool background, CancellationToken ct)
     {
@@ -89,7 +90,7 @@ public sealed partial class SshSession
             // Older gateways expose the running revision through public_status, separate from list.
             try
             {
-                var status = await RequestGatewayAsync(new { action = "public_status" }, ct, timeout: TimeSpan.FromSeconds(8));
+                var status = await RequestGatewayAsync(new { action = "public_status", bundledGatewayRevision = BundledGatewayRevision.Value }, ct, timeout: TimeSpan.FromSeconds(8));
                 sample = SampleGatewayVersion(status);
             }
             catch (Exception error) when (!ct.IsCancellationRequested && !mountLifetime.IsCancellationRequested &&
@@ -101,7 +102,8 @@ public sealed partial class SshSession
         }
         var value = JsonNode.Parse(result.GetRawText())!.AsObject();
         value["gatewayRevision"] = sample.Revision;
-        value["gatewayUpdateAvailable"] = sample.Revision is int installed && installed < BundledGatewayRevision.Value;
+        value["gatewayUpdateAvailable"] = sample.Revision is int installed &&
+            (installed < BundledGatewayRevision.Value || installed == BundledGatewayRevision.Value && sample.ComponentsOutdated);
         if (gatewaySubscription is { } subscription) value["subscription"] = subscription.DeepClone();
         return JsonSerializer.SerializeToElement(value);
     }
@@ -216,7 +218,7 @@ public sealed partial class SshSession
         var files = authorizeExisting ? null : await SelectGatewayPackageAsync(useBundled, ct);
         if (!authorizeExisting && files is null) return OfflineGatewayChoice();
         var result = await RequestGatewayAsync(new { action = "install", accepted = true, files, cloudcli, authorizeExisting }, ct,
-            timeout: TimeSpan.FromMinutes(12));
+            timeout: TimeSpan.FromMinutes(30));
         gatewayVersion = null;
         if (Server is { } server
             && (result.TryGetProperty("backend", out var backend) && backend.GetString() == "cloudcli"
@@ -234,12 +236,13 @@ public sealed partial class SshSession
             timeout.Token);
     }
 
-    public async Task<JsonElement> RepairPublicGatewayAsync(bool reinstallCloudCLI, CancellationToken ct, bool useBundled = false)
+    public async Task<JsonElement> RepairPublicGatewayAsync(bool reinstallCloudCLI, CancellationToken ct, bool useBundled = false,
+        bool updateManagedCloudCLI = false)
     {
         var files = await SelectGatewayPackageAsync(useBundled, ct);
         if (files is null) return OfflineGatewayChoice();
         var result = await RequestAsync<JsonElement>("safe_code_api_repair",
-            new { action = "repair", accepted = true, files, reinstallCloudCLI }, ct);
+            new { action = "repair", accepted = true, files, reinstallCloudCLI, updateManagedCloudCLI }, ct);
         gatewayVersion = null;
         RememberPublicGateway(result);
         if (!reinstallCloudCLI || !result.TryGetProperty("cloudcliPort", out var port) || !port.TryGetInt32(out int localPort))

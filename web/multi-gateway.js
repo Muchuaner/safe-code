@@ -3,7 +3,6 @@
 (() => {
   let main = document.querySelector('main');
   const header = main.querySelector('.gateway-header');
-  const select = header.querySelector('#gateway-selector');
   const gear = header.querySelector('.mg-gear');
 
   const panel = document.createElement('section');
@@ -21,15 +20,20 @@
     </header>
     <section data-step="loading" class="dialog-content" hidden><p data-notice class="notice" role="status"></p></section>
     <section data-step="home" hidden>
-      <div class="dialog-content mg-choices">
+      <div class="dialog-content">
+        <fieldset class="mg-switch" hidden><legend>切换网关</legend><div class="mg-list"></div></fieldset>
+        <p data-notice class="notice" role="status" hidden></p>
+        <div class="mg-choices">
         <button type="button" data-next="create"><strong>生成绑定码</strong><small>使用激活码</small></button>
         <button type="button" data-next="pair"><strong>绑定设备</strong><small>使用另一台网关的绑定码</small></button>
+        </div>
       </div>
       <footer class="dialog-footer"><button type="button" data-mg-close>关闭</button></footer>
     </section>
     <form data-step="create" hidden>
       <div class="dialog-content">
-        <label>激活码<input name="code" type="password" maxlength="64" required autocomplete="off" spellcheck="false" placeholder="粘贴激活码"></label>
+        <label>激活码<input name="code" type="password" maxlength="64" required autocomplete="off" spellcheck="false" placeholder="粘贴激活码" aria-describedby="activation-tip"></label>
+        <small id="activation-tip">请联系管理员获得激活码</small>
         <p data-notice class="notice" role="status" hidden></p>
       </div>
       <footer class="dialog-footer"><button type="button" data-next="home">返回</button><button type="submit" class="primary">核对激活码</button></footer>
@@ -71,21 +75,18 @@
     review: '确认使用激活码', issued: '绑定码已生成', pair: '绑定设备'};
   let pageGateway = gatewayRoute();
   let managing = pageGateway !== 'all';
-  const controls = select.parentElement;
+  const controls = gear.parentElement;
+  const choices = find('.mg-list');
+  let opening = 0;
 
   let unboundLocal = false;
   let directoryRequest = 0;
   let lastDisplayedRequest = 0;
-  if (pageGateway !== 'local') {
-    const waiting = new Option(pageGateway === 'all' ? '全部网关' : '已绑定网关（等待读取名称）', pageGateway);
-    waiting.disabled = true;
-    select.add(waiting);
-    select.value = pageGateway;
-    if (pageGateway === 'all') {
-      main.classList.add('mg-remote');
-      panel.hidden = false;
-      panel.textContent = '等待读取网关列表…';
-    }
+  renderSwitcher();
+  if (pageGateway === 'all') {
+    main.classList.add('mg-remote');
+    panel.hidden = false;
+    panel.textContent = '等待读取网关列表…';
   }
 
   async function call(action, data = {}) {
@@ -110,7 +111,8 @@
     for (const item of steps) item.hidden = item.dataset.step !== step;
     find('#mg-heading').textContent = titles[step];
     note('');
-    find('[data-step]:not([hidden]) :is(input:not([readonly]), button, input)')?.focus();
+    const active = find('[data-step]:not([hidden])');
+    (active.querySelector('fieldset:not([hidden]) input:checked:enabled') || active.querySelector('input:not([readonly]):not([type=radio]), button'))?.focus();
   }
 
   function duration(days) { return days === null ? '永久' : days + ' 天'; }
@@ -167,7 +169,7 @@
 
   function display() {
     if (!directory) return;
-    const selected = directory.children.find(gateway => gateway.id === select.value);
+    const selected = directory.children.find(gateway => gateway.id === pageGateway);
     const summary = pageGateway === 'all' || (pageGateway !== 'local' && selected?.scope !== 'manage');
     const canManage = !summary;
     if (managing !== canManage) {
@@ -182,11 +184,11 @@
       panel.textContent = '当前网关授权已失效。';
       return;
     }
-    const list = select.value === 'all'
+    const list = pageGateway === 'all'
       ? [directory.self, ...directory.children]
-      : directory.children.filter((gateway) => gateway.id === select.value);
+      : directory.children.filter((gateway) => gateway.id === pageGateway);
     const cards = list.map(card);
-    if (select.value === 'all') {
+    if (pageGateway === 'all') {
       const total = document.createElement('p');
       total.textContent = '已登记及绑定 ' + list.length + ' 台 · 在线 ' + list.filter(x => x.online).length + ' 台';
       cards.unshift(total);
@@ -194,21 +196,50 @@
     panel.replaceChildren(...cards);
   }
 
-  function renderDirectory() {
-    select.replaceChildren(
-      new Option('本机网关 · ' + (directory.self.address || directory.self.name), 'local'),
-      ...(directory.children.length || pageGateway === 'all' ? [new Option('全部网关', 'all')] : []),
-      ...directory.children.map((entry) => new Option([entry.name, entry.address].filter(Boolean).join(' · '), entry.id)),
-    );
-    if ([...select.options].some(option => option.value === pageGateway)) {
-      select.value = pageGateway;
-    } else if (pageGateway !== 'local') {
-      const unavailable = new Option('当前网关授权已失效', pageGateway);
-      unavailable.disabled = true;
-      select.add(unavailable);
-      select.value = pageGateway;
+  function renderSwitcher() {
+    const children = directory?.children || [];
+    const current = children.find(item => item.id === pageGateway);
+    const self = directory?.self;
+    const title = pageGateway === 'local' ? '网关总览' : pageGateway === 'all' ? '全部网关' :
+      current?.name || (directory ? '网关授权已失效' : '已绑定网关');
+    const heading = main.querySelector('.overview-heading h1');
+    heading.textContent = title;
+    heading.title = [title, current?.address].filter(Boolean).join(' · ');
+    const targets = [['local', '本机网关', self?.address || self?.name]];
+    if (children.length || pageGateway === 'all') targets.push(['all', '全部网关']);
+    for (const {id, name, address, scope} of children) {
+      targets.push([id, name, [address, scope !== 'manage' && '只读'].filter(Boolean).join(' · ')]);
     }
+    if (!targets.some(([id]) => id === pageGateway)) targets.push([pageGateway, title, '', true]);
+    const signature = JSON.stringify([targets, pageGateway]);
+    if (choices.dataset.state === signature) return;
+    choices.dataset.state = signature;
+    const focused = choices.contains(document.activeElement);
+    choices.closest('fieldset').hidden = targets.length < 2;
+    choices.replaceChildren(...targets.map(([id, name, detail, disabled]) => {
+      const row = document.createElement('label');
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'gateway-target';
+      radio.value = id;
+      radio.disabled = !!disabled;
+      radio.checked = pageGateway === id;
+      const text = document.createElement('span');
+      text.textContent = name;
+      if (detail) {
+        const info = document.createElement('small');
+        info.textContent = detail;
+        text.append(info);
+      }
+      row.append(radio, text);
+      return row;
+    }));
+    if (focused) choices.querySelector('input:checked:not(:disabled),input:enabled')?.focus();
+  }
+
+  function renderDirectory() {
     display();
+    renderSwitcher();
   }
 
   async function load() {
@@ -236,6 +267,7 @@
 
   function replaceDashboard() {
     dashboard.stop();
+    if (dialog.open) dialog.close();
     const body = gatewayTemplate.cloneNode(true);
     main = body.querySelector('main');
     const heading = main.querySelector('.gateway-header');
@@ -252,10 +284,13 @@
 
   window.addEventListener('hashchange', () => {
     const next = gatewayRoute();
-    if (next === pageGateway) return;
+    if (next === pageGateway) {
+      if (location.hash === '#directory') gear.click();
+      return;
+    }
     if (busy || dashboard.busy) {
       openGateway(pageGateway);
-      select.value = pageGateway;
+      renderSwitcher();
       return;
     }
     pageGateway = next;
@@ -263,20 +298,15 @@
     replaceDashboard();
     const entry = directory?.children.find(item => item.id === next);
     managing = next === 'local' || (next !== 'all' && (!directory || entry?.scope === 'manage'));
-    select.value = next;
-    if (directory && select.value === next) display();
-    else if (directory) renderDirectory();
+    renderSwitcher();
+    if (directory) display();
     else {
-      if (![...select.options].some(option => option.value === next)) {
-        select.add(new Option(next === 'all' ? '全部网关' : '已绑定网关（等待读取名称）', next));
-      }
-      select.value = next;
       panel.hidden = managing;
       main.classList.toggle('mg-remote', !managing);
       if (!managing) panel.textContent = '等待读取网关列表…';
     }
     if (managing) dashboard.start();
-    select.focus({preventScroll:true});
+    gear.focus({preventScroll:true});
     if (location.hash === '#directory') gear.click();
   });
 
@@ -293,25 +323,39 @@
       finally { busy = false; button.disabled = false; }
     });
   }
-  select.addEventListener('change', () => openGateway(select.value));
+  choices.addEventListener('change', event => {
+    const id = event.target.value;
+    if (!dialog.open || busy || dashboard.busy || event.target.disabled) {
+      for (const radio of choices.querySelectorAll('input')) radio.checked = radio.value === pageGateway;
+      note('请等当前操作结束后再切换网关。', true);
+      return;
+    }
+    dialog.close();
+    openGateway(id);
+  });
+
+  function home() {
+    const context = find('.mg-context');
+    context.hidden = !directory || pageGateway === 'local';
+    context.textContent = context.hidden ? '' : '绑定操作使用本机网关 · ' + (directory.self.address || directory.self.name);
+    show('home');
+  }
+
   gear.addEventListener('click', async () => {
-    show('loading');
+    if (dialog.open) return;
+    const request = ++opening;
     dialog.showModal();
+    if (directory) { home(); return; }
+    show('loading');
     note('正在读取授权状态…');
     try {
       await load();
-      if (!dialog.open) return;
-      const context = find('.mg-context');
-      context.textContent = '操作网关 · 本机 ' + (directory.self.address || directory.self.name);
-      context.hidden = false;
-      show('home');
+      if (dialog.open && request === opening) home();
     } catch (error) {
-      if (error.status === 401) {
-        if (Number.isInteger(dashboard.revision) && dashboard.revision < 34) {
-          note('请先在网关设置中更新网关，再使用多网关绑定。', true);
-        } else show('home');
-      } else {
-        const older = Number.isInteger(dashboard.revision) && dashboard.revision < 29;
+      if (!dialog.open || request !== opening) return;
+      const older = Number.isInteger(dashboard.revision) && dashboard.revision < (error.status === 401 ? 34 : 29);
+      if (pageGateway !== 'local' || !older) home();
+      if (older || error.status !== 401) {
         note(older ? '请先回到网关设置，点击「更新网关」，再打开多网关管理。' : error.message, true);
       }
     }
@@ -367,6 +411,7 @@
     void load().catch(() => {});
   });
   dialog.addEventListener('close', () => {
+    ++opening;
     if (managing && location.hash === '#directory') dashboard.start();
     find('.mg-result').value = '';
     find('.mg-context').hidden = true;

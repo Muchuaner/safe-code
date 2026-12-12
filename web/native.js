@@ -20,6 +20,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     };
     let developerPreview=false;
     let cloudLoginAttempt=null;
+    let codexLoginState='unknown',codexLoginFlow=null,codexCheck=0;
     const consentIds=['usage-consent','settings-usage-consent','diagnostics-consent','settings-diagnostics-consent'];
     let servicePreferences=null, update=null;
     function showPreferences(p){
@@ -95,7 +96,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(!stack.includes(this))stack.push(this);
       };
       const sizes={
-        'mount-dialog':[540,510],'client-window':[745,490],
+        'mount-dialog':[540,510],'client-window':[745,490],'codex-login-dialog':[460,360],
         'login-help-dialog':[620,495],'ip-policy-dialog':[490,495],'socks-dialog':[490,505],
         'remote-folder-dialog':[460,435],'operation-log-dialog':[540,425],
         'claude-desktop-dialog':[450,470],'gateway-repair-dialog':[450,420],'cloud-remote-dialog':[470,445],
@@ -169,7 +170,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     let environmentTimer=null;
     let accountOptions={};
     const originalRenderTasks=renderTasks;renderTasks=function(){originalRenderTasks();syncAdvancedButtons();};
-    const ids = ['account','localization','desktop','chrome','input','claude','ssh'];
+    const ids = ['account','localization','desktop','chrome','input','claude','codex','ssh'];
     window.safeCodeNativeLog = (step,line) => {
       if (/Traceback \(most recent call last\)|\b\w*(?:Error|Exception):|^\s*(?:E:|ERROR:|fatal:)|no space left on device|permission denied/i.test(line)) {
         line=userErrorText(line,'当前步骤遇到错误，请查看部署结果。');
@@ -240,6 +241,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#cloud-state').textContent=server.cloudReady?'已就绪':'未安装';$('#install-cloud').disabled=server.cloudReady;$('#install-cloud').textContent=server.cloudReady?'已安装':'安装';$('#open-cloud').disabled=!server.cloudReady;if($('#open-cloud-remote'))$('#open-cloud-remote').disabled=!server.cloudReady;
       renderTasks();
       if(connectionReady&&!hadAccount&&server.statuses?.account)void refreshPublicGateway();
+      if(currentMode==='maintenance')void checkCodexLogin();
     }
     function setMetrics(stats){
       const values=$$('.network-top strong');
@@ -320,11 +322,15 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       renderConnectionKeyAction();
     }
     function stopConnectionMonitors(){
+      if($('#codex-login-dialog').open)$('#codex-login-dialog').close();
+      cancelCodexLogin();
+      ++codexCheck;codexLoginState='unknown';
       clearInterval(metricsTimer);clearInterval(resourceTimer);clearInterval(environmentTimer);
       clearTimeout(publicGatewayTimer);
     }
-    function prepareWorkspace(settings){
-      setWorkspacePhase('connecting');$('#switch-server').hidden=true;
+    function prepareWorkspace(settings, quick=false){
+      if(!quick)setWorkspacePhase('connecting');
+      $('#switch-server').hidden=true;
       stopConnectionMonitors();
       publicGatewayEnabled=false;publicGatewayReachable=false;publicGatewayLoading=false;publicGatewayMissing=false;
       publicGatewayUpgrade=false;publicGatewayNeedsCloudKey=false;publicGatewayNeedsCloudLogin=false;
@@ -343,7 +349,13 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       states=Array(tasks.length).fill('pending');taskLogs=Array(tasks.length).fill('等待连接完成。');selectedTasks.clear();selecting=false;renderTasks();
       serverConnection={ingressIp:settings.host,egressIp:''};$('#server-ingress').textContent=settings.host;$('#server-address').textContent='正在检查…';
       $('#ip-location').textContent='等待连接';$('#ip-location').title='';$('#ip-score').textContent='—';$('#score-unit').textContent='';$('#rating-state').textContent='待检查';setMetrics(null);
-      switchMode('deployment');lockWorkspace(true);showScreen('workspace');connectionProgress('正在连接服务器…');$('#connection-progress-text').focus({preventScroll:true});
+      lockWorkspace(true);
+      if(quick){
+        $('#workspace-hostname').textContent=settings.note||settings.host;
+        $('#workspace-connection-state').textContent='正在切换…';
+        return;
+      }
+      switchMode('deployment');showScreen('workspace');connectionProgress('正在连接服务器…');$('#connection-progress-text').focus({preventScroll:true});
     }
     async function confirmServerIdentity(response){const changed=!!response.key.previousFingerprint;
       const attempt=connectionAttempt;
@@ -357,9 +369,10 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       clearTimeout(startupRetryTimer);
       const attempt=++connectionAttempt;lastSettings=settings;
       if(automatic){$('#ip').value=settings.host;$('#username').value=settings.username;sshPort=settings.port||22;}
-      $('#password').type='password';setEye($('#reveal'),false);prepareWorkspace(settings);
+      const quick=settings.savedProfile&&settings.connected&&!$('#workspace-screen').hidden&&$('#workspace-screen').dataset.phase==='ready';
+      $('#password').type='password';setEye($('#reveal'),false);prepareWorkspace(settings,quick);
       try{
-        await sizeRequest;await new Promise(resolve=>requestAnimationFrame(resolve));
+        if(!quick){await sizeRequest;await new Promise(resolve=>requestAnimationFrame(resolve));}
         let response;
         for(;;){
           if(attempt!==connectionAttempt)return null;
@@ -393,9 +406,11 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         $('#password').value='';serverConnection={ingressIp:result.ipPolicy?.ingressIp||settings.host,egressIp:result.ipPolicy?.egressIp||result.observedEgressIp||''};$('#server-ingress').textContent=serverConnection.ingressIp;$('#server-address').textContent=serverConnection.egressIp||'待确认';
         taskLogs=Array(tasks.length).fill('');busy=false;connectionReady=true;connectionInFlight=false;lockWorkspace(false);applyServer(result);
         previousServer=null;$('#back').textContent='返回使用声明';
-        setWorkspacePhase('ready');await resizeScreen('workspace');
+        const keptSize=quick&&$('#workspace-screen').dataset.phase==='ready';
+        setWorkspacePhase('ready');if(!keptSize)await resizeScreen('workspace');
         if(attempt!==connectionAttempt)return null;
-        revealWorkspace();$('#workspace-hostname').focus({preventScroll:true});
+        if(!keptSize)revealWorkspace();
+        $('#workspace-hostname').focus({preventScroll:true});
         let metricsBusy=false;
         const measure=async()=>{
           if(metricsBusy||!connectionReady||attempt!==connectionAttempt)return;
@@ -412,7 +427,16 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         await pollClaudeBridge();
         if(attempt!==connectionAttempt)return null;
         if(response.gatewayWarnings?.length)void showAppMessage(response.gatewayWarnings.join('\n'),{title:'网关未恢复'});
-        if(result.activeJobs?.length)void resumeJob(result.activeJobs[0]);return result;
+        if(response.reused){
+          // Show the cached workspace immediately. Re-read jobs and service
+          // state on this SSH transport, ignoring replies from older visits.
+          void native('inspect').then(fresh=>{
+            if(!fresh||attempt!==connectionAttempt||!connectionReady||busy||nativeServer!==result)return;
+            applyServer(fresh);
+            if(fresh.activeJobs?.length)void resumeJob(fresh.activeJobs[0]);
+          }).catch(()=>{});
+        }else if(result.activeJobs?.length)void resumeJob(result.activeJobs[0]);
+        return result;
       }catch(error){
         if(attempt!==connectionAttempt)return null;
         connectionReady=false;connectionInFlight=false;lockWorkspace(true);connectionProgress(userErrorText(error),true);
@@ -477,17 +501,17 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         $('#login-form').reset();resetLogin();$('#username').required=$('#password').required=true;
         $('#back').textContent='返回当前服务器';$('#enter-preview').disabled=true;
         $('#login-screen').classList.add('switching-server');showScreen('login');$('#ip').focus();
-      });
+      }, profile=>native('login.note',profile));
     };
     $('#disconnect-server').onclick=()=>leaveServer(null);
     async function leaveServer(target) {
       if(!connectionReady||busy)return;
-      const button=$('#disconnect-server'), label=button.textContent;
+      const button=$('#disconnect-server span'), label=button.textContent;
       button.textContent=target?'正在切换…':'正在退出…';
       busy=true;lockWorkspace(true);renderTasks();
       try{
         await native('connection.disconnect',target ? {switching:true} : {});
-        previousServer=target?lastSettings:null;
+        previousServer=target?{host:lastSettings.host,username:lastSettings.username,port:lastSettings.port||22,savedProfile:true,connected:true}:null;
         connectionAttempt++;
         connectionReady=false;nativeServer=null;lastSettings=null;sshPort=22;
         accountOptions={};resetDeploymentSettings();resetHostControl();
@@ -580,7 +604,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           states[index]='pending';taskLogs[index]=inputRemovalMessage(result);
         }else{
           if(!result.statuses?.[step])throw new Error(tasks[index][0]+'验证未通过，请查看日志。');
-          taskLogs[index]='部署完成，已通过实际状态检查。';
+          taskLogs[index]=step==='codex'?'已安装，请在 CloudCLI 的「设置 → 智能体 → Codex」登录。':'部署完成，已通过实际状态检查。';
           if(index===0){accountOptions={};accountDraftPending=false;}
         }
       }catch(error){
@@ -687,7 +711,115 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const checkingCloudLogin=cloudLoginAttempt===connectionAttempt;
       $('#cloud-login').disabled=!connectionReady||!nativeServer?.statuses?.account||busy||checkingCloudLogin;
       $('#cloud-login').textContent=checkingCloudLogin?'查询中…':'查询密码';
+      renderCodexLogin();
     }
+    function renderCodexLogin(){
+      const account=connectionReady&&nativeServer?.statuses?.account;
+      const state=!account?'unknown':codexLoginFlow?'waiting':codexLoginState;
+      const labels={unknown:'未检测',missing:'未安装',checking:'检测中…',signedOut:'未登录',
+        signedIn:'已登录',waiting:'登录中…',error:'待检查'};
+      $('#codex-login-state').textContent=labels[state];
+      $('#codex-login-summary').textContent=state==='missing'?'请先在部署模式安装 Codex CLI。':
+        state==='signedIn'?'服务器上的 Codex CLI 已登录。':
+        state==='error'?'登录状态待确认，请点击登录重新检查。':'为服务器上的 Codex CLI 登录 ChatGPT 账号。';
+      $('#codex-login').disabled=!account||busy||!!publicGatewayOperation||!['signedOut','error'].includes(state);
+    }
+    async function checkCodexLogin(){
+      if(!connectionReady||!nativeServer?.statuses?.account||codexLoginFlow)return;
+      const generation=++codexCheck;
+      codexLoginState='checking';renderCodexLogin();
+      let state;
+      try{state=await native('codexLogin.status',{},{ms:16000,message:'等待登录状态超时。'});}
+      catch{state='error';}
+      if(generation!==codexCheck||!connectionReady)return;
+      codexLoginState=['signedIn','signedOut','missing'].includes(state)?state:'error';
+      renderCodexLogin();
+    }
+    $('#maintenance-mode').addEventListener('click',checkCodexLogin);
+    function clearCodexLink(){
+      $('#codex-login-url').value='';
+      $('#codex-login-instructions').hidden=true;
+      $('#codex-login-copy').disabled=true;
+    }
+    function cancelCodexLogin(){
+      const flow=codexLoginFlow;
+      codexLoginFlow=null;
+      clearCodexLink();
+      if(!flow)return;
+      codexLoginState='checking';
+      void native('codexLogin.cancel',{attempt:flow.id}).catch(()=>{}).finally(()=>{
+        if(flow.connection===connectionAttempt&&connectionReady&&!codexLoginFlow)void checkCodexLogin();
+      });
+      renderCodexLogin();
+    }
+    const codexDialog=$('#codex-login-dialog'),codexStatus=$('#codex-login-status');
+    const codexCopy=$('#codex-login-copy'),codexCancel=$('#codex-login-cancel');
+    const codexFailures={
+      missing:'服务器上没有可用的 Codex CLI，请先在部署模式安装。',
+      unknown:'无法核验服务器上的 Codex CLI，请检查安装和工作用户权限后重试。',
+      localBusy:'本机回调端口 1455 不可用，请关闭其他 Codex 登录窗口后重试。',
+      busy:'服务器上已有登录任务或端口 1455 被占用，请稍后重试。',
+      invalid:'无法验证 OpenAI 授权链接，请检查服务器上的 Codex CLI 版本后重试。',
+      expired:'登录等待超时，请重新获取授权链接。',
+      cancelled:'登录已取消。如需继续，请重新登录。',
+      unverified:'授权结束，但未能核验登录状态。请重新进入维护模式检查。',
+      failed:'Codex CLI 登录未完成，请检查服务器连接和授权结果后重试。'
+    };
+    function currentCodexLogin(flow){
+      return flow&&codexLoginFlow===flow&&codexDialog.open&&flow.connection===connectionAttempt&&connectionReady;
+    }
+    codexDialog.addEventListener('close',()=>{if(!codexDialog.open)cancelCodexLogin();});
+    window.addEventListener('pagehide',cancelCodexLogin);
+    $('#codex-login-close').onclick=codexCancel.onclick=()=>codexDialog.close();
+    codexCopy.onclick=async()=>{
+      const flow=codexLoginFlow,text=$('#codex-login-url').value;
+      if(!currentCodexLogin(flow)||!text)return;
+      try{
+        if(await native('copy',{text})===false)throw new Error('无法写入剪贴板。');
+        if(currentCodexLogin(flow))codexStatus.textContent='链接已复制，等待浏览器授权…';
+      }catch{
+        if(!currentCodexLogin(flow))return;
+        $('#codex-login-url').select();
+        codexStatus.textContent='复制失败，请手动复制选中的链接。';
+      }
+    };
+    $('#codex-login').onclick=async()=>{
+      if($('#codex-login').disabled||codexLoginFlow)return;
+      const flow={id:crypto.randomUUID(),connection:connectionAttempt};
+      codexLoginFlow=flow;++codexCheck;
+      $('#codex-login-host').textContent=nativeServer.hostname?'「'+nativeServer.hostname+'」':'当前服务器';
+      clearCodexLink();codexCopy.hidden=false;codexCancel.textContent='取消';
+      codexStatus.removeAttribute('data-failed');codexStatus.textContent='正在向服务器获取授权链接…';
+      codexDialog.showModal();renderCodexLogin();
+      const args={attempt:flow.id};
+      let state='failed';
+      try{
+        const prompt=await native('codexLogin.start',args,{ms:40000,message:codexFailures.expired});
+        if(!currentCodexLogin(flow)){
+          // A fast close can reach the native dispatcher before start.
+          if(prompt?.state==='waiting')void native('codexLogin.cancel',args).catch(()=>{});
+          return;
+        }
+        state=prompt?.state;
+        if(state==='waiting'&&prompt.url){
+          $('#codex-login-url').value=prompt.url;
+          $('#codex-login-instructions').hidden=false;codexCopy.disabled=false;
+          codexStatus.textContent='等待浏览器授权（限时 5 分钟），完成后自动核验。';
+          state=(await native('codexLogin.wait',args,{ms:320000,message:codexFailures.expired}))?.state;
+        }
+      }catch{
+        if(!currentCodexLogin(flow))return;
+        void native('codexLogin.cancel',args).catch(()=>{});
+        state='failed';
+      }
+      if(!currentCodexLogin(flow))return;
+      codexLoginFlow=null;clearCodexLink();
+      codexCancel.textContent='关闭';codexCopy.hidden=true;
+      codexLoginState=state==='signedIn'||state==='missing'?state:'error';
+      codexStatus.toggleAttribute('data-failed',state!=='signedIn');
+      codexStatus.textContent=state==='signedIn'?'登录成功，已核验服务器上的 Codex CLI。':codexFailures[state]||codexFailures.failed;
+      renderCodexLogin();
+    };
     for(const key of ['mount','cloud']){const log=document.createElement('p');log.id=key+'-live-log';log.className='advanced-live-log';log.hidden=true;$('#'+key+'-summary')?.after(log);if(!log.isConnected)$('#install-'+key).closest('.advanced-card').querySelector('.advanced-copy>div').append(log);log.title='点击查看安装日志';log.onclick=()=>{const op=operationHistory.get(key==='cloud'?'cloud':'mount_install');if(op){displayedOperation=op;$('#operation-log-title').textContent=op.label;$('#operation-log-status').textContent=op.status;$('#operation-log-output').textContent=op.lines.join('\n');$('#operation-log-dialog').showModal();}};}
     setInterval(()=>{if(advancedOperation&&!advancedOperation.done)$('#operation-log-status').textContent='正在安装，已用时 '+Math.floor((Date.now()-advancedOperation.started)/1000)+' 秒。'},1000);
     async function installAdvanced(key){
@@ -1042,7 +1174,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(publicGatewayNeedsCloudKey)return publicGatewayNeedsCloudLogin
         ?'请使用 CloudCLI 网页账号授权，以支持图片、附件、计划模式和桌面工具审批。'
         :'请使用已有的 CloudCLI 网页账号授权，或填入 CloudCLI API Key。';
-      if(publicGatewayUpgrade)return '当前客户端包含新版网关。点击「更新网关」更新 VPS，保留已有 API Key。';
+      if(publicGatewayUpgrade)return '点击「更新网关」将同步已部署的管理网页，升级受管的旧版 CloudCLI，保留账号和 API Key。请等任务空闲后再更新。';
       if(publicGatewayEnabled)return '点击「管理网关」创建 API Key，再回到主界面粘贴。';
       if(publicGatewayMissing)return '点击「启用」安装并开放公网网关。首次安装可能需要几分钟。';
       return '点击「启用」开放公网网关。';
@@ -1064,7 +1196,8 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         publicGatewayMissing=status.installed===false;
         if(Number.isInteger(status.bundledGatewayRevision))bundledGatewayRevision=status.bundledGatewayRevision;
         publicGatewayLegacy=!publicGatewayMissing&&(status.backend!=='cloudcli'||(status.gatewayRevision??0)<minimumGatewayRevision);
-        publicGatewayUpgrade=!publicGatewayMissing&&(publicGatewayLegacy||(status.gatewayRevision??0)<bundledGatewayRevision);
+        publicGatewayUpgrade=!publicGatewayMissing&&(publicGatewayLegacy||(status.gatewayRevision??0)<bundledGatewayRevision||
+          (status.gatewayRevision===bundledGatewayRevision && status.gatewayComponentsOutdated===true));
         publicGatewayEnabled=status.enabled===true;
         publicGatewayWebAccountConfigured=typeof status.cloudcliWebAccountConfigured==='boolean'
           ?status.cloudcliWebAccountConfigured:undefined;
@@ -1249,7 +1382,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     }
     async function installGatewayPackage(operation,args,attempt,dialog){
       const current=()=>attempt===connectionAttempt&&connectionReady&&dialog.open;
-      const timeout={ms:15*60000,message:'等待网关操作结果超时，请刷新服务器状态。'};
+      const timeout={ms:35*60000,message:'等待网关操作结果超时，请刷新服务器状态。'};
       const result=await native(operation,args,timeout);
       if(!result?.requiresBundledConfirmation)return result;
       if(!current())return null;
@@ -1348,12 +1481,12 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         const authorizeExisting=!updating&&!publicGatewayMissing&&!publicGatewayLegacy&&!!cloudcli;
         if(updating!==publicGatewayUpgrade&&!authorizeExisting)return;
         if(publicGatewayMissing||publicGatewayUpgrade||cloudcli){
-          setPublicGatewayOperation(authorizeExisting?'正在验证 CloudCLI 授权。':updating?'正在更新公网网关。':'正在准备 CloudCLI 并部署公网网关，可能需要几分钟。');
+          setPublicGatewayOperation(authorizeExisting?'正在验证 CloudCLI 授权。':updating?'正在检查受管 CloudCLI 并更新网关，可能需要几分钟。':'正在准备 CloudCLI 并部署公网网关，可能需要几分钟。');
           const installArgs={accepted:true};
           if(cloudcli)installArgs.cloudcli=cloudcli;
           if(authorizeExisting)installArgs.authorizeExisting=true;
           const status=updating&&!publicGatewayLegacy&&!cloudcli?
-            await installGatewayPackage('safeCodeApi.repair',{accepted:true,reinstallCloudCLI:false},attempt,publicGatewayDialog):
+            await installGatewayPackage('safeCodeApi.repair',{accepted:true,reinstallCloudCLI:false,updateManagedCloudCLI:true},attempt,publicGatewayDialog):
             await installGatewayPackage('safeCodeApi.install',installArgs,attempt,publicGatewayDialog);
           if(!status||attempt!==connectionAttempt)return;
           clearCloudAuthorization();
@@ -1370,7 +1503,10 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           renderPublicGatewayStatus(status);
         }
         if(updating){
-          if(publicGatewayUpgrade)throw new Error('网关仍报告旧版本，请重试更新。');
+          const verified = await readPublicGatewayStatus();
+          if(attempt!==connectionAttempt)return;
+          renderPublicGatewayStatus(verified);
+          if(publicGatewayUpgrade)throw new Error('网关、管理网页或受管 CloudCLI 尚未完成更新，请核对服务状态后重试。');
           return;
         }
         if(!publicGatewayEnabled){
@@ -2312,7 +2448,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           let selected;
           await openServerPicker(sample,()=>[sample,{...sample,port:2222}],p=>{selected=p});
           await native('acceptance.capture',{tag:'switch'});
-          $('#server-switch-list button:enabled').click();
+          $('#server-switch-list .server-option:enabled').click();
           if(selected?.port!==2222)throw new Error('未选中不同端口的服务器');
           switchMode('maintenance');if($('#maintenance-panel').hidden)throw new Error('维护模式不可见');
           await new Promise(r=>setTimeout(r,460));await native('acceptance.capture',{tag:'maintenance'});
