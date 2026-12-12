@@ -1162,6 +1162,72 @@ class SafeCodeApiTest(unittest.TestCase):
             login.assert_called_once_with(work_python)
             admin.assert_not_called()
 
+    def test_gateway_repair_backfills_usage_plugin_after_success(self):
+        app = self.root/'desktop-api'
+        app.mkdir()
+        (app/'server.py').write_text('GATEWAY_REVISION = 106\n')
+        cloud_unit = self.root/'safe-code-cloudcli.service'
+        cloud_unit.touch()
+        entry = SimpleNamespace(pw_name='fixture', pw_dir=str(self.root))
+        options = {'accepted': True, 'reinstallCloudCLI': False}
+        updated = {'backend': 'cloudcli', 'gatewayRevision': 107}
+
+        def stage(options, source):
+            (source/'server.py').write_text('GATEWAY_REVISION = 107\n')
+
+        with (patch.object(agent, 'STATE', self.root),
+              patch.object(agent, 'API_DIRECTORY', app),
+              patch.object(agent, 'API_UNIT', self.root/'safe-code-desktop-api.service'),
+              patch.object(agent, 'CLOUD_UNIT', cloud_unit),
+              patch.object(agent, 'secure_root_directory'),
+              patch.object(agent, 'managed_service'),
+              patch.object(agent, 'migrate_default_cloudcli_memory_limit'),
+              patch.object(agent, 'gateway_install_files', side_effect=stage),
+              patch.object(agent, 'safe_code_api_admin', return_value={'gatewayRevision': 106}),
+              patch.object(agent, 'replace_gateway_programs', return_value=updated) as replace,
+              patch.object(agent, 'user_files', return_value=SimpleNamespace(stdout='installed')) as user_files,
+              patch.object(agent, 'log') as log):
+            replace.side_effect = RuntimeError('upgrade failed')
+            with self.assertRaisesRegex(RuntimeError, 'upgrade failed'):
+                agent.repair_safe_code_api(entry, [], options, [])
+            user_files.assert_not_called()
+
+            replace.side_effect = None
+            self.assertEqual(agent.repair_safe_code_api(entry, [], options, []), updated)
+            user_files.assert_called_once_with(
+                'cloud_usage_plugin', '.claude-code-ui/plugins/claude-usage',
+                source=agent.CLOUD_USAGE_SOURCE, commit=agent.CLOUD_USAGE_COMMIT,
+                node=str(agent.NODE_ROOT), archive=agent.CLOUD_USAGE_ARCHIVE,
+                archiveSha256=agent.CLOUD_USAGE_ARCHIVE_SHA256)
+
+            user_files.side_effect = OSError('download unavailable')
+            self.assertEqual(agent.repair_safe_code_api(entry, [], options, []), updated)
+            self.assertIn('自动安装未完成', log.call_args.args[0])
+
+            cloud_unit.unlink()
+            user_files.reset_mock()
+            self.assertEqual(agent.repair_safe_code_api(entry, [], options, []), updated)
+            user_files.assert_not_called()
+
+    def test_usage_plugin_installer_skips_existing_installation(self):
+        plugins = self.root/'.claude-code-ui/plugins'
+        installed = plugins/'existing-plugin'
+        installed.mkdir(parents=True)
+        manifest = installed/'manifest.json'
+        manifest.write_bytes(b'{"name":"claude-usage","version":"1.0.0"}')
+        settings = installed/'settings.json'
+        settings.write_bytes(b'{"enabled":false}')
+
+        request = {'operation': 'cloud_usage_plugin', 'relative': '.claude-code-ui/plugins/claude-usage',
+                   'commit': agent.CLOUD_USAGE_COMMIT, 'node': str(self.root/'missing-node')}
+        result = subprocess.run([sys.executable, '-I', '-c', agent.USER_FILES], text=True, check=True,
+                                input=json.dumps(request), capture_output=True,
+                                env={**os.environ, 'HOME': str(self.root)}, timeout=5)
+        self.assertEqual(result.stdout.strip(), 'existing')
+        self.assertEqual(list(plugins.iterdir()), [installed])
+        self.assertEqual(manifest.read_bytes(), b'{"name":"claude-usage","version":"1.0.0"}')
+        self.assertEqual(settings.read_bytes(), b'{"enabled":false}')
+
     def test_cleanup_removes_only_managed_state_and_is_repeatable(self):
         folder = self.root.resolve()
         app = folder/'opt/desktop-api'
