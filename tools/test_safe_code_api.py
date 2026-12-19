@@ -396,14 +396,18 @@ class SafeCodeApiTest(unittest.TestCase):
         gateway.remember_subscription({**sample, 'sampled_at': 50, 'windows': {'five_hour': {'used': 100}}})
         self.assertEqual(json.loads(gateway.subscription_path.read_text()), gateway.subscription)
         self.registry.record(other, model, False, usage)
+        # Balance and quota stay out of the reply unless one of them is running low.
         self.assertEqual(gateway.account_footer(digest, model, usage),
-                         ('Key 余额 $0.9200', '账户额度 · 5 h 75% · 7 d 91%'))
+                         ('Key 余额仅剩 $0.9200',))
         self.registry.record(digest, model, False, usage)
         self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 920_000_000)
-        self.assertEqual(gateway.account_footer(other, model, usage)[0], 'Key 余额 不限额')
-        gateway.remember_subscription({'source': 'cloudcli_plugin', 'sampled_at': 101, 'windows': {'five_hour': {'used': 0, 'resets_at': 1}}})
-        self.assertEqual(gateway.account_footer(digest, model, {})[1],
-                         '账户额度 · 5 h 暂无记录 · 7 d 暂无记录')
+        self.assertEqual(gateway.account_footer(other, model, usage), ())
+        gateway.remember_subscription({**sample, 'sampled_at': 101, 'windows': {'five_hour': {'used': 95}, 'seven_day': {'used': 9}}})
+        self.assertEqual(gateway.account_footer(other, model, usage), ('5 h 额度仅剩 5%',))
+        gateway.remember_subscription({'source': 'cloudcli_plugin', 'sampled_at': 102, 'windows': {'five_hour': {'used': 95, 'resets_at': 1}}})
+        self.assertEqual(gateway.account_footer(other, model, {}), ())
+        self.registry.update(digest, '', 0, budget_nanos=10_000_000_000)
+        self.assertEqual(gateway.account_footer(digest, model, {}), ())
 
     def test_turn_footer_subtracts_only_the_unbilled_part_of_realtime_usage(self):
         gateway = object.__new__(server.PublicServer)
@@ -419,7 +423,7 @@ class SafeCodeApiTest(unittest.TestCase):
         meter.unlogged = self.registry.record_live_usage(digest, 'native-session', receipt)
         meter.samples = receipt
         self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 980_000_000)
-        self.assertEqual(gateway.account_footer(digest, model, summary, meter)[0], 'Key 余额 $0.9200')
+        self.assertEqual(gateway.account_footer(digest, model, summary, meter), ('Key 余额仅剩 $0.9200',))
         metered_tokens, covered = meter.take_settlement()
         self.assertEqual(metered_tokens, 10_000)
         self.registry.record(digest, model, False, server.unmetered_usage(summary, covered))

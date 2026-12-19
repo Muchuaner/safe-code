@@ -2472,7 +2472,8 @@ class CloudCliProgress:
         if self.account_footer is not None and usage is not None:
             self.flush_answer()
             lines = self.account_footer(self.reported_model or self.model, usage, self.live_usage)
-            self.write_part(''.join('\n\n> **SafeCode** · '+line for line in lines)+'\n\n')
+            if lines:
+                self.write_part(''.join('\n\n> **SafeCode** · '+line for line in lines)+'\n\n')
         return self.take_content()
 
     def take_content(self):
