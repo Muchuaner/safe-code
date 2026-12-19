@@ -204,10 +204,31 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     }
     const originalShowScreen=showScreen;
     showScreen=function(name){originalShowScreen(name);resizeScreen(name);};
+    async function chooseSshKey(button,error){
+      button.disabled=true;
+      try{return await native('ssh.pickKey');}
+      catch{error.textContent='无法选择本机私钥，请重试。';}
+      finally{button.disabled=false;}
+    }
+    const pickSshKey=$('#ssh-key-pick'), passphraseInput=$('#ssh-passphrase');
+    pickSshKey.onclick=async()=>{
+      const selection=sshKeySelection;
+      const key=await chooseSshKey(pickSshKey,$('#connection-message'));
+      if(!key?.keyId||selection!==sshKeySelection||$('#login-screen').hidden)return;
+      setSshLoginKey({keyId:key.keyId,name:key.name});
+      passphraseInput.focus();
+    };
+    function checkSavedKeyTarget(){
+      if(sshKeySelection?.savedProfile&&!sameServer(sshKeySelection,{
+        host:$('#ip').value.trim(),username:$('#username').value.trim(),port:sshPort
+      }))setSshLoginKey({});
+    }
+    $('#ip').addEventListener('input',checkSavedKeyTarget);
+    $('#username').addEventListener('input',checkSavedKeyTarget);
     const advanced=$('#advanced-connect');
     advanced.onclick=()=>{$('#ssh-port').value=String(sshPort);$('#advanced-dialog').showModal();$('#ssh-port').focus();};
     $('#ssh-port').addEventListener('input',()=>$('#ssh-port').setCustomValidity(''));
-    $('#advanced-form').onsubmit=e=>{e.preventDefault();const input=$('#ssh-port');const port=Number(input.value);input.setCustomValidity(Number.isInteger(port)&&port>=1&&port<=65535?'':'SSH 端口必须在 1 到 65535 之间。');if(!$('#advanced-form').reportValidity())return;sshPort=port;$('#advanced-dialog').close();};
+    $('#advanced-form').onsubmit=e=>{e.preventDefault();const input=$('#ssh-port');const port=Number(input.value);input.setCustomValidity(Number.isInteger(port)&&port>=1&&port<=65535?'':'SSH 端口必须在 1 到 65535 之间。');if(!$('#advanced-form').reportValidity())return;sshPort=port;checkSavedKeyTarget();$('#advanced-dialog').close();};
     async function beginPreview(){
       if(enteringServer) return;
       await native('preview.begin');previousServer=null;$('#back').textContent='返回使用声明';
@@ -225,7 +246,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const hadAccount=!!nativeServer?.statuses?.account;
       inputManaged=!!server.inputManaged;rebootRequired=!!server.rebootRequired;
       $('#workspace-hostname').textContent=server.hostname||'服务器工作台';
-      nativeServer=server;$('#switch-server').hidden=false;$('#update-login-password').hidden=false;$('#disconnect-server').hidden=false;$('#host-manage').disabled=!server.statuses?.account;states=ids.map(id=>server.statuses?.[id]?'done':'pending');
+      $('#update-login-password').hidden=!!lastSettings?.usesPrivateKey;
+      $('#update-login-key').hidden=!lastSettings?.usesPrivateKey;
+      nativeServer=server;$('#switch-server').hidden=false;$('#disconnect-server').hidden=false;$('#host-manage').disabled=!server.statuses?.account;states=ids.map(id=>server.statuses?.[id]?'done':'pending');
       if(currentTask>=0&&states[currentTask]!=='done')states[currentTask]='running';
       const desired=currentLocale();if(desired&&(server.timezone!==desired.timezone||server.systemLocale!==desired.locale))states[1]='pending';
       if(server.ipPolicy){ipPolicy=server.ipPolicy;$('#ip-policy-state').textContent=server.ipPolicyHealthy?(ipPolicy.lockIngress&&ipPolicy.lockEgress?'已锁定':ipPolicy.lockIngress||ipPolicy.lockEgress?'部分锁定':'未锁定'):'待检查';}
@@ -345,7 +368,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#claude-desktop-dialog').close();
       publicGatewaySubscription=undefined;
       $('#public-gateway-footer').hidden=true;
-      setResources(null,'等待服务器连接完成。');setEnvironmentAssessment(null,'等待连接');$('#update-login-password').hidden=true;$('#disconnect-server').hidden=true;nativeServer=null;connectionReady=false;connectionInFlight=true;busy=false;currentTask=-1;accountOptions={};resetDeploymentSettings();ipPolicy={lockIngress:false,lockEgress:false};
+      setResources(null,'等待服务器连接完成。');setEnvironmentAssessment(null,'等待连接');$('#update-login-key').hidden=$('#update-login-password').hidden=true;$('#disconnect-server').hidden=true;nativeServer=null;connectionReady=false;connectionInFlight=true;busy=false;currentTask=-1;accountOptions={};resetDeploymentSettings();ipPolicy={lockIngress:false,lockEgress:false};
       resetHostControl();
       $('#account-settings').close();$('#localization-dialog').close();
       states=Array(tasks.length).fill('pending');taskLogs=Array(tasks.length).fill('等待连接完成。');selectedTasks.clear();selecting=false;renderTasks();
@@ -369,6 +392,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     }
     async function connect(settings, automatic=false, retries=0){
       clearTimeout(startupRetryTimer);
+      // Keep the passphrase only for this attempt and its host-trust challenge.
+      const passphrase=settings.passphrase;
+      delete settings.passphrase;
       const attempt=++connectionAttempt;lastSettings=settings;
       if(automatic){$('#ip').value=settings.host;$('#username').value=settings.username;sshPort=settings.port||22;}
       const quick=settings.savedProfile&&settings.connected&&!$('#workspace-screen').hidden&&$('#workspace-screen').dataset.phase==='ready';
@@ -378,7 +404,10 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         let response;
         for(;;){
           if(attempt!==connectionAttempt)return null;
-          response=await native('connect',{host:settings.host,username:settings.username,...(settings.savedProfile?{savedProfile:true}:{password:settings.password}),port:settings.port||sshPort,automatic});
+          const credentials=settings.savedProfile ? {savedProfile:true} :
+            settings.usesPrivateKey ? {keyId:settings.keyId} : {password:settings.password};
+          if(settings.usesPrivateKey&&passphrase!==undefined)credentials.passphrase=passphrase;
+          response=await native('connect',{host:settings.host,username:settings.username,...credentials,port:settings.port||sshPort,automatic});
           if(attempt!==connectionAttempt)return null;
           if(response.retryable&&automatic){
             connectionInFlight=false;
@@ -404,6 +433,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           native('deployment.settings.get').catch(()=>null),native('account.draft.get').catch(()=>null)
         ]);
         if(attempt!==connectionAttempt)return null;
+        lastSettings.usesPrivateKey=response.usesPrivateKey??settings.usesPrivateKey;
+        delete lastSettings.keyId;
+        setSshLoginKey(null);
         applyDeploymentSettings(saved);accountOptions=draft||{};accountDraftPending=!!draft;
         $('#password').value='';serverConnection={ingressIp:result.ipPolicy?.ingressIp||settings.host,egressIp:result.ipPolicy?.egressIp||result.observedEgressIp||''};$('#server-ingress').textContent=serverConnection.ingressIp;$('#server-address').textContent=serverConnection.egressIp||'待确认';
         taskLogs=Array(tasks.length).fill('');busy=false;connectionReady=true;connectionInFlight=false;lockWorkspace(false);applyServer(result);
@@ -455,9 +487,14 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     $('#edit-connection').onclick=()=>{
       clearTimeout(startupRetryTimer);connectionAttempt++;resetHostControl();native('connection.cancel');
       showScreen('login');resetLogin();
-      $('#back').textContent=previousServer?'重新连接上一台服务器':'返回使用声明';$('#ip').focus();
+      if(lastSettings?.usesPrivateKey&&lastSettings.savedProfile)fillSavedLogin(lastSettings);
+      $('#back').textContent=previousServer?'重新连接上一台服务器':'返回使用声明';
+      if(lastSettings?.needsPassphrase)passphraseInput.focus();else $('#ip').focus();
     };
-    $('#retry-connect').onclick=()=>{if(lastSettings)void connect(lastSettings);};
+    $('#retry-connect').onclick=()=>{
+      if(lastSettings?.needsPassphrase)$('#edit-connection').click();
+      else if(lastSettings)void connect(lastSettings);
+    };
     stopConnectionKey.onclick=async()=>{
       if(stopConnectionKey.hidden||keyBusy)return;
       clearTimeout(startupRetryTimer);
@@ -483,6 +520,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#login-screen').classList.remove('switching-server');
     }
     $('#back').onclick=()=>{
+      setSshLoginKey(null);
       if(previousServer&&!connectionReady){
         const target=previousServer;previousServer=null;$('#back').textContent='返回使用声明';
         $('#ip').value=target.host;$('#username').value=target.username;sshPort=target.port||22;
@@ -498,11 +536,13 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const attempt=connectionAttempt;
       openServerPicker(lastSettings,()=>native('login.servers'),target=>{
         if(attempt!==connectionAttempt||busy||!connectionReady)return;
-        if(target){void leaveServer({...target,savedProfile:true});return;}
+        if(target&&(target.connected||!target.needsPassphrase)){void leaveServer({...target,savedProfile:true});return;}
         enteringServer=true;connectedPort=sshPort;sshPort=22;
         $('#login-form').reset();resetLogin();$('#username').required=$('#password').required=true;
         $('#back').textContent='返回当前服务器';$('#enter-preview').disabled=true;
-        $('#login-screen').classList.add('switching-server');showScreen('login');$('#ip').focus();
+        $('#login-screen').classList.add('switching-server');showScreen('login');
+        if(target){fillSavedLogin(target);passphraseInput.focus();}
+        else $('#ip').focus();
       }, profile=>native('login.note',profile));
     };
     $('#disconnect-server').onclick=()=>leaveServer(null);
@@ -513,7 +553,8 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       busy=true;lockWorkspace(true);renderTasks();
       try{
         await native('connection.disconnect',target ? {switching:true} : {});
-        previousServer=target?{host:lastSettings.host,username:lastSettings.username,port:lastSettings.port||22,savedProfile:true,connected:true}:null;
+        previousServer=target?{host:lastSettings.host,username:lastSettings.username,port:lastSettings.port||22,savedProfile:true,connected:true,
+          usesPrivateKey:lastSettings.usesPrivateKey,needsPassphrase:lastSettings.needsPassphrase}:null;
         connectionAttempt++;
         connectionReady=false;nativeServer=null;lastSettings=null;sshPort=22;
         accountOptions={};resetDeploymentSettings();resetHostControl();
@@ -528,7 +569,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(!target) returnToServerLogin();
       }catch(error){
         if (target) {
-          endServerEntry();sshPort=lastSettings.port||22;$('#ip').value=lastSettings.host;
+          endServerEntry();setSshLoginKey(null);sshPort=lastSettings.port||22;$('#ip').value=lastSettings.host;
           $('#username').value=lastSettings.username;$('#password').value='';showScreen('workspace');
         }
         void showAppMessage(userErrorText(error),{title:target?'暂时无法切换服务器':'尚未退出服务器'});
@@ -546,7 +587,6 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       e.preventDefault();
       const host=$('#ip').value.trim();
       const username=$('#username').value.trim();
-      const password=$('#password').value;
       if(isDeveloperHost(host)){
         if(enteringServer){$('#connection-message').textContent='请填写远程服务器地址。';return;}
         try{await beginPreview();}catch(error){await showAppMessage(userErrorText(error));}return;
@@ -556,7 +596,22 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         $('#connection-message').className='connection-message error';
         return;
       }
-      const target={host,username,password,port:sshPort};
+      const target={host,username,port:sshPort};
+      checkSavedKeyTarget();
+      if(sshKeySelection){
+        if(!sshKeySelection.savedProfile&&!sshKeySelection.keyId){
+          $('#connection-message').className='connection-message error';
+          $('#connection-message').textContent='请选择本机 SSH 私钥文件。';
+          pickSshKey.focus();
+          return;
+        }
+        target.usesPrivateKey=true;
+        if(sshKeySelection.savedProfile)target.savedProfile=true;
+        else target.keyId=sshKeySelection.keyId;
+        target.passphrase=passphraseInput.value;
+        target.needsPassphrase=!!target.passphrase;
+        passphraseInput.value='';
+      }else target.password=$('#password').value;
       if(enteringServer)await leaveServer(target);else await connect(target);
     };
     function inputRemovalMessage(server){
@@ -704,7 +759,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     function beginOperation(key,label){advancedOperation={key,label,lines:[],started:Date.now(),done:false,status:'正在准备…'};operationHistory.set(key,advancedOperation);displayedOperation=advancedOperation;$('#operation-log-title').textContent=label;$('#operation-log-status').textContent='正在准备…';$('#operation-log-output').textContent='';$('#operation-log-dialog').showModal();appendOperationLog('已开始，请等待服务器返回实际进度。');}
     function syncAdvancedButtons(){
       $('#disconnect-server').disabled=busy;$('#switch-server').disabled=busy;
-      $('#update-login-password').disabled=busy;
+      $('#update-login-key').disabled=$('#update-login-password').disabled=busy;
       if(document.querySelector('#bridge-manage'))$('#bridge-manage').disabled=busy||bridgeBusy||(!isMac&&!nativeServer?.statuses?.account);
       if(document.querySelector('#host-manage'))$('#host-manage').disabled=busy||hostBusy||!nativeServer?.statuses?.account;
       renderDesktopAccess();
@@ -906,7 +961,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     window.safeCodeMountStatus=status=>{
       const button=$('#mount-guard-status');button.textContent=status.count?'挂载 '+status.count+' 个目录 · '+(status.state==='connected'?'守护中':status.state==='attention'?'需要处理':'重连中'):'挂载守护 · 未挂载';button.title=status.message;
       button.classList.toggle('inactive',!status.count||status.state!=='connected'||status.authenticationRequired);
-      if(status.authenticationRequired)$('#update-login-password').classList.add('needs-credentials');else $('#update-login-password').classList.remove('needs-credentials');
+      for(const entry of $$('.credential-entry'))entry.classList.toggle('needs-credentials',!!status.authenticationRequired);
       if(status.count)$('#mount-summary').textContent='已挂载 '+status.count+' 个目录，'+(status.state==='connected'?'断线自动恢复。':status.message+'。');
     };
     $('#mount-guard-status').onclick=()=>native('mount.status.open').catch(error=>showAppMessage(userErrorText(error)));
@@ -967,29 +1022,66 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       }catch(e){await showAppMessage(userErrorText(e));}
       finally{accountSaving=false;save.disabled=false;}
     };
-    let credentialSaving=false;
-    $('#update-login-password').onclick=async()=>{
+    const credentialDialog=$('#credential-dialog'),credentialError=$('#credential-error');
+    const credentialPassword=$('#credential-password'),credentialPassphrase=$('#credential-passphrase');
+    const credentialPicker=$('#credential-key-pick');
+    let credentialSaving=false,credentialKeyId;
+    function setCredentialKey(key){
+      credentialKeyId=key?.keyId;
+      credentialPassphrase.value='';
+      credentialPicker.title=$('#credential-key-pick span').textContent=key?.name||'选择本机私钥';
+      credentialError.textContent='';
+    }
+    credentialPicker.onclick=async()=>{
+      const key=await chooseSshKey(credentialPicker,credentialError);
+      if(!key?.keyId||!credentialDialog.open)return;
+      setCredentialKey(key);
+      credentialPassphrase.focus();
+    };
+    $('#update-login-key').onclick=$('#update-login-password').onclick=async()=>{
       if(busy||credentialSaving)return;
-      try{const info=await native('connection.info');if(!info)throw new Error('请先登录服务器。');
+      const attempt=connectionAttempt;
+      try{
+        const info=await native('connection.info');
+        if(attempt!==connectionAttempt||busy||credentialDialog.open)return;
+        if(!info)throw new Error('请先登录服务器。');
+        const byKey=!!lastSettings?.usesPrivateKey;
+        $('#credential-title').textContent=byKey?'更新登录密钥':'更新登录密码';
         $('#credential-target').textContent=info.username+' @ '+info.host+':'+info.port;
-        $('#credential-password').value='';$('#credential-password').type='password';setEye($('#credential-form [data-reveal]'),false);$('#credential-error').textContent='';$('#credential-dialog').showModal();$('#credential-password').focus();
+        $('#credential-password-fields').hidden=byKey;
+        $('#credential-key-fields').hidden=!byKey;
+        credentialPassword.required=!byKey;
+        credentialPassword.type='password';setEye($('#credential-form [data-reveal]'),false);
+        setCredentialKey();
+        credentialDialog.showModal();
+        (byKey?credentialPicker:credentialPassword).focus();
       }catch(error){showAppMessage(userErrorText(error));}
     };
-    $('#close-credential').onclick=()=>{if(!credentialSaving)$('#credential-dialog').close();};
-    $('#credential-dialog').addEventListener('cancel',event=>{if(credentialSaving)event.preventDefault();});
-    $('#credential-dialog').addEventListener('close',()=>{$('#credential-password').value='';});
+    $('#close-credential').onclick=()=>{if(!credentialSaving)credentialDialog.close();};
+    credentialDialog.addEventListener('cancel',event=>{if(credentialSaving)event.preventDefault();});
+    credentialDialog.addEventListener('close',()=>{credentialPassword.value='';setCredentialKey();});
     $('#credential-form').onsubmit=async event=>{
       event.preventDefault();if(credentialSaving||busy||!$('#credential-form').reportValidity())return;
+      const byKey=!!lastSettings?.usesPrivateKey,kind=byKey?'密钥':'密码';
+      if(byKey&&!credentialKeyId){
+        credentialError.textContent='请选择本机 SSH 私钥文件。';
+        credentialPicker.focus();return;
+      }
       credentialSaving=true;busy=true;renderTasks();
       const controls=[...$('#credential-form').querySelectorAll('input,button'),$('#close-credential')];for(const control of controls)control.disabled=true;
-      $('#credential-error').textContent='正在验证新密码并恢复连接…';
+      credentialError.textContent='正在验证新'+kind+'并恢复连接…';
       try{
-        const password=$('#credential-password').value;$('#credential-password').value='';
-        const result=await native('connection.reauthenticate',{password});if(lastSettings)lastSettings.password=password;
-        window.safeCodeMountStatus(result.mount);$('#credential-dialog').close();
+        const password=credentialPassword.value,needsPassphrase=!!credentialPassphrase.value;
+        const pending=native('connection.reauthenticate',byKey?{keyId:credentialKeyId,passphrase:credentialPassphrase.value}:{password});
+        credentialPassword.value=credentialPassphrase.value='';
+        const result=await pending;
+        if(byKey)lastSettings.needsPassphrase=needsPassphrase;
+        else if(lastSettings)lastSettings.password=password;
+        window.safeCodeMountStatus(result.mount);credentialDialog.close();
         void refreshPublicGateway();
-        await showAppMessage(result.mount.authenticationRequired?'新密码已验证；挂载仍需处理，请查看挂载守护状态。':'新密码已验证，登录信息已更新。'+(result.mount.count?'挂载状态：'+result.mount.message+'。':''),{title:'登录密码已更新'});
-      }catch(error){$('#credential-error').textContent=userErrorText(error)+' 原挂载和缓存已保留，可重新输入密码。';}
+        const status=result.mount.authenticationRequired?'挂载仍需处理，请查看挂载守护状态。':result.mount.count?result.mount.message:'';
+        await showAppMessage('新'+kind+'已验证，登录信息已更新。'+status,{title:'登录'+kind+'已更新'});
+      }catch(error){credentialError.textContent=userErrorText(error)+' 原挂载和缓存已保留，请重试。';}
       finally{credentialSaving=false;busy=false;for(const control of controls)control.disabled=false;renderTasks();}
     };
     if(isMac){
@@ -1019,8 +1111,11 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       }catch(error){showAppMessage(userErrorText(error));}
     };
     function fillSavedLogin(saved){
-      if(!saved||enteringServer||!$('#workspace-screen').hidden)return;
-      $('#ip').value=saved.host;$('#username').value=saved.username;$('#password').value=saved.password;sshPort=saved.port||22;
+      if(!saved||!$('#workspace-screen').hidden)return;
+      const {host,username,port=22,usesPrivateKey,needsPassphrase}=saved;
+      $('#ip').value=host;$('#username').value=username;sshPort=port;
+      setSshLoginKey(usesPrivateKey?{host,username,port,savedProfile:true,needsPassphrase}:null);
+      if(!usesPrivateKey)$('#password').value=saved.password||'';
     }
     const restore=$('#restore-saved-login');
     async function loadLoginForm(){
@@ -1029,7 +1124,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         const saved=await native('login.load');
         if(attempt!==connectionAttempt)return;
         if(saved){
-          if(!['#ip','#username','#password'].some(id=>$(id).value))fillSavedLogin(saved);
+          if(!enteringServer&&!sshKeySelection&&!['#ip','#username','#password'].some(id=>$(id).value))fillSavedLogin(saved);
           return;
         }
       }catch{}
@@ -1045,7 +1140,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         fillSavedLogin(login);
         restore.hidden=true;
         const saved=await native('gateways.resume-settings');
-        if(saved&&!$('#login-screen').hidden&&!connectionInFlight)await connect(saved,true);
+        if(saved&&!saved.needsPassphrase&&!$('#login-screen').hidden&&!connectionInFlight)await connect(saved,true);
       }catch(error){await showAppMessage(userErrorText(error));}
       finally{restore.disabled=false;}
     };
@@ -1655,6 +1750,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     }
     function showApiAccess(remember=true){
       if(apiScreen.hidden){
+        passphraseInput.value='';
         apiReturn=$('#workspace-screen').hidden?'login':'workspace';
         if(remember)rememberApiMode(true);
         showScreen('api');$('#api-title').focus();
@@ -2366,7 +2462,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(attempt!==connectionAttempt)return;
       if(prefersApi&&!$('#login-screen').hidden){showApiAccess(false);return;}
       const settings=await native('gateways.resume-settings');
-      if(attempt===connectionAttempt&&settings&&!$('#login-screen').hidden&&!connectionInFlight)await connect(settings,true);
+      if(attempt===connectionAttempt&&settings&&!settings.needsPassphrase&&!$('#login-screen').hidden&&!connectionInFlight)await connect(settings,true);
     }).catch(()=>{});
     for(const button of document.querySelectorAll('[data-open-services]')){
       if(isMac)button.onclick=()=>native('services.open').catch(error=>showAppMessage(userErrorText(error)));

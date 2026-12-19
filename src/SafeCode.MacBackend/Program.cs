@@ -28,6 +28,7 @@ internal sealed class MacBackend : IDisposable
     private readonly ConcurrentDictionary<string,DiagnosticTrace> traces=new();
     private readonly ConcurrentDictionary<int,Task> tasks=new();
     private SshSession? session;
+    private readonly SshLogin sshLogin = new();
     private readonly WorkspaceSessions backgroundSessions = new();
     private DesktopKeyAccess? keyAccess;
     private DesktopKeyAccess.DeviceSetup? pendingKeyDevice;
@@ -465,8 +466,9 @@ internal sealed class MacBackend : IDisposable
                 var remembered = LocalSecrets.IsUnlocked ? LocalSecrets.Load() : null;
                 bool resumeHost=remembered!=null&&File.Exists(Path.Combine(directory,"desktop-key.state"))
                     &&hostControl?.CanResume(remembered)==true;
-                return remembered!=null&&(resumeHost||SshSession.CanResumePublicGateway(directory,remembered))?remembered:null;
-            case "login.load":case "login.restoreSaved":return LocalSecrets.IsUnlocked?LocalSecrets.Load():null;
+                return remembered!=null&&(resumeHost||SshSession.CanResumePublicGateway(directory,remembered))?SshLogin.ForLoginForm(remembered):null;
+            case "login.load":case "login.restoreSaved":return LocalSecrets.IsUnlocked?SshLogin.ForLoginForm(LocalSecrets.Load()):null;
+            case "ssh.pickKey":return sshLogin.Select(Read("path"));
             case "login.servers": return LocalSecrets.Login.List(backgroundSessions.IsConnected);
             case "login.note":
                 return LocalSecrets.Login.SetNote(Read("host"), Read("username"), args.GetProperty("port").GetInt32(), Read("note"));
@@ -477,8 +479,10 @@ internal sealed class MacBackend : IDisposable
                 using(var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
                     timeout.CancelAfter(TimeSpan.FromSeconds(90));
-                    try{await recovering.ReauthenticateAsync(Read("password"),timeout.Token);}catch(Exception error){throw new InvalidOperationException(ConnectionErrors.Describe(error),error);}
-                    try{if(LocalSecrets.IsUnlocked)LocalSecrets.Save(new(recovering.Host,recovering.LoginUsername,Read("password"),recovering.Port));}catch{Log("connection","新密码已验证，但登录记忆未能保存，下次请重新填写。");}
+                    var (updatedLogin, _) = sshLogin.Resolve(args, LocalSecrets.Login, recovering);
+                    try{await recovering.ReauthenticateAsync(updatedLogin,timeout.Token);}catch(Exception error){throw new InvalidOperationException(ConnectionErrors.Describe(error),error);}
+                    sshLogin.ClearSelection();
+                    try{if(LocalSecrets.IsUnlocked)LocalSecrets.Save(updatedLogin);}catch{Log("connection","登录信息已验证，但登录记忆未能保存，下次请重新填写。");}
                 }
                 return new{ready=true,mount=recovering.GetMountStatus()};
             case "notice.state":return new{accepted=File.Exists(Path.Combine(directory,"notice-accepted-v2"))||services.NoticeWasConfirmed};
@@ -524,13 +528,7 @@ internal sealed class MacBackend : IDisposable
                         session.Dispose();
                         session=null;
                     }
-                    var host = Read("host");
-                    var username = Read("username");
-                    int sshPort = args.TryGetProperty("port", out var port) ? port.GetInt32() : 22;
-                    bool useSaved = args.TryGetProperty("savedProfile", out var savedProfile) && savedProfile.ValueKind == JsonValueKind.True;
-                    var settings = useSaved
-                        ? LocalSecrets.Login.Find(host, username, sshPort)
-                        : new ConnectionSettings(host, username, Read("password"), sshPort);
+                    var (settings, useSaved) = sshLogin.Resolve(args, LocalSecrets.Login);
                     var pooled = await backgroundSessions.TakeAsync(settings, useSaved, connecting.Token);
                     var currentSession = session = pooled ?? new SshSession(directory);
                     if (pooled == null)
@@ -544,6 +542,7 @@ internal sealed class MacBackend : IDisposable
                     }
                     var server = pooled?.Server ?? await currentSession.ConnectAsync(settings,_=>false,connecting.Token);
                     challenge=null;
+                    sshLogin.ClearSelection();
                     var warnings=new List<string>();
                     if (!LocalSecrets.IsUnlocked)
                         warnings.Add("本机钥匙串尚未授权，无法保存本次登录信息。");
@@ -568,7 +567,7 @@ internal sealed class MacBackend : IDisposable
                         {warnings.Add("本机远程控制恢复超时，可在设置中重试。");}
                     }
                     connecting.Token.ThrowIfCancellationRequested();
-                    return new{ready=true,server,gatewayWarnings=warnings,reused=pooled!=null};
+                    return new{ready=true,server,gatewayWarnings=warnings,reused=pooled!=null,settings.UsesPrivateKey};
                 }
                 catch(HostTrustRequiredException error){challenge=(Guid.NewGuid().ToString("N"),error.Key);return new{requiresTrust=true,token=challenge.Value.Token,key=error.Key};}
                 catch(Exception error){
@@ -641,8 +640,11 @@ internal sealed class MacBackend : IDisposable
             case "mount.status":return session?.GetMountStatus()??new(0,"idle","未挂载目录",0,0,0,0,0);
             case "mount.apply":step="mount_apply";return await RequireSession().ApplyMountsAsync(JsonSerializer.Deserialize<List<MountMapping>>(args.GetProperty("mappings"),JsonDefaults.Options)??[],ct);
             case "ip.apply":
-                step="ip_policy";var changed=await RequireSession().ApplyIpPolicyAsync(JsonSerializer.Deserialize<IpPolicySettings>(args,JsonDefaults.Options)??throw new ArgumentException("缺少设置。"),ct);
-                try{if(LocalSecrets.IsUnlocked&&LocalSecrets.Load() is {} saved)LocalSecrets.Login.Save(saved with{Host=RequireSession().Host,Port=RequireSession().Port}, saved);}
+                step="ip_policy";
+                var ipSession=RequireSession();
+                var oldHost=ipSession.Host;
+                var changed=await ipSession.ApplyIpPolicyAsync(JsonSerializer.Deserialize<IpPolicySettings>(args,JsonDefaults.Options)??throw new ArgumentException("缺少设置。"),ct);
+                try{if(LocalSecrets.IsUnlocked)LocalSecrets.Login.MoveHost(oldHost,ipSession);}
                 catch{Log("connection","服务器设置已应用，但本机保存的登录信息未能更新。");}
                 return changed;
             case "socks.probe":
