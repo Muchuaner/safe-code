@@ -146,7 +146,8 @@ async function openServerPicker(current, loadProfiles, choose, saveNote) {
         host.textContent = profile.note || profile.host;
         host.classList.toggle('has-note', !!profile.note);
         host.title = host.textContent;
-        detail.textContent = (profile.note ? profile.host + ' · ' : '') + profile.username + ' · SSH ' + (profile.port || 22);
+        detail.textContent = (profile.note ? profile.host + ' · ' : '') + profile.username + ' · SSH ' + (profile.port || 22) +
+          (profile.usesPrivateKey ? ' · 密钥' : '');
       }
       describe();
       label.append(host, detail);
@@ -238,6 +239,35 @@ $('#desktop-card').onclick=()=>launchClient('desktop');
 $('#accept').onclick=()=>{showScreen('login');$('#ip').focus();};
 $('#back').onclick=()=>{stopWork();$('#login-form').reset();resetLogin();showScreen('notice');};
 $('#reveal').onclick=()=>{const visible=$('#password').type==='password';$('#password').type=visible?'text':'password';setEye($('#reveal'),visible);$('#reveal').setAttribute('aria-label',visible?'隐藏密码':'显示密码');};
+// A key selection holds only a native picker handle or a saved server identity.
+let sshKeySelection = null;
+function updateLoginRequirements() {
+  const preview = isDeveloperHost($('#ip').value.trim());
+  $('#username').required = !preview;
+  $('#password').required = !preview && !sshKeySelection;
+  $('#ssh-passphrase').required = !preview && !!sshKeySelection?.needsPassphrase;
+  $('#connect').disabled = !preview && !$('#ssh-key-preview').hidden;
+}
+function setSshLoginKey(selection) {
+  sshKeySelection = selection;
+  const keyMode = !!selection, desktop = document.documentElement.classList.contains('native-client');
+  $('#ssh-auth-password').setAttribute('aria-pressed', String(!keyMode));
+  $('#ssh-auth-key').setAttribute('aria-pressed', String(keyMode));
+  $('#ssh-password-fields').hidden = keyMode;
+  $('#ssh-key-fields').hidden = $('#ssh-key-hint').hidden = !keyMode || !desktop;
+  $('#ssh-key-preview').hidden = !keyMode || desktop;
+  const label = selection?.savedProfile ? '已保存的私钥' : selection?.name || '选择本机私钥';
+  $('#ssh-key-pick span').textContent = label;
+  $('#ssh-key-pick').title = label;
+  $('#ssh-passphrase').value = '';
+  $('#ssh-passphrase').placeholder = selection?.needsPassphrase ? '请输入私钥口令' : '私钥口令（可选）';
+  if (keyMode) $('#password').value = '';
+  resetLogin();
+  updateLoginRequirements();
+}
+$('#ssh-auth-key').onclick = () => { if (!sshKeySelection) setSshLoginKey({}); };
+$('#ssh-auth-password').onclick = () => { if (sshKeySelection) setSshLoginKey(null); };
+$('#login-form').addEventListener('reset', () => setSshLoginKey(null));
 function resetLogin(){
   $('#login-form').querySelectorAll('input,button').forEach(el=>el.disabled=false);
   $('#back').disabled=false;$('#password').type='password';setEye($('#reveal'),false);$('#reveal').setAttribute('aria-label','显示密码');
@@ -248,7 +278,7 @@ function returnToServerLogin(){
   stopWork();
   serverConnection={ingressIp:'',egressIp:''};
   $('#server-ingress').textContent='';$('#server-address').textContent='';
-  $('#update-login-password').hidden=true;$('#switch-server').hidden=true;$('#disconnect-server').hidden=true;
+  $('#update-login-key').hidden=$('#update-login-password').hidden=true;$('#switch-server').hidden=true;$('#disconnect-server').hidden=true;
   $('#login-form').reset();
   $('#username').required=true;$('#password').required=true;
   resetLogin();showScreen('login');$('#ip').focus();
@@ -282,10 +312,11 @@ function setResources(stats, message) {
   $('#server-resources').title = message || '服务器实时监控，每5秒更新；内存按已用量显示（扣除可回收缓存），硬盘为根分区；容量按 GiB 显示。';
 }
 function enterDeveloperPreview(){
+  setSshLoginKey(null);
   setResources(null,'预览模式未连接服务器，不显示模拟的监控数值。');
   setWorkspacePhase('preview');$('#workspace-hostname').textContent='服务器工作台';$('#switch-server').hidden=true;
   stopWork();serverConnection={ingressIp:'127.0.0.1',egressIp:'127.0.0.1'};
-  $('#password').value='';$('#server-ingress').textContent='127.0.0.1';$('#server-address').textContent='127.0.0.1';$('#update-login-password').hidden=true;$('#disconnect-server').hidden=true;
+  $('#password').value='';$('#server-ingress').textContent='127.0.0.1';$('#server-address').textContent='127.0.0.1';$('#update-login-key').hidden=$('#update-login-password').hidden=true;$('#disconnect-server').hidden=true;
   states=Array(tasks.length).fill('pending');taskLogs=Array(tasks.length).fill('');resetDeploymentSettings();
   $('#rating-state').textContent='示例数据';$('#ip-location').textContent='开发预览';$('#ip-location').title='';$('#ip-score').textContent='—';$('#score-unit').textContent='';
   let banner=$('#developer-preview');if(!banner){banner=document.createElement('div');banner.id='developer-preview';banner.className='developer-preview';$('.window>.titlebar').insertBefore(banner,$('.window-controls'));}
@@ -294,7 +325,7 @@ function enterDeveloperPreview(){
   renderTasks();resetLogin();switchMode('deployment');showScreen('workspace');revealWorkspace();
 }
 // 预览地址不需要填写用户名或密码。
-$('#ip').addEventListener('input',()=>{const preview=isDeveloperHost($('#ip').value.trim());$('#username').required=!preview;$('#password').required=!preview;});
+$('#ip').addEventListener('input',updateLoginRequirements);
 const browserServers = [];
 let browserServer;
 function connectBrowserServer(profile) {
@@ -329,6 +360,7 @@ $('#login-form').onsubmit = event => {
   if (window.__safeCodeDesktop) {showAppMessage('客户端核心模块未就绪，无法连接。');return;}
   const host = $('#ip').value.trim(), username = $('#username').value.trim();
   if (isDeveloperHost(host)) {enterDeveloperPreview();return;}
+  if (sshKeySelection) return;
   if (!host || !username) {$('#connection-message').textContent='请填写 IP 地址和用户名。';return;}
   connectBrowserServer({host, username, port: Number($('#ssh-port').value) || 22});
 };

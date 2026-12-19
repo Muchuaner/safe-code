@@ -1,5 +1,4 @@
 using Renci.SshNet;
-using Renci.SshNet.Common;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -31,25 +30,25 @@ public sealed partial class SshSession
         return new(guardedMappings.Count,mountState,mountMessage,since>0?(long)System.Diagnostics.Stopwatch.GetElapsedTime(since).TotalSeconds:0,Interlocked.Read(ref previousToServer)+stats.BytesToServer,Interlocked.Read(ref previousToLocal)+stats.BytesToLocal,Interlocked.Read(ref previousFiles)+stats.CompletedFiles,stats.ActiveTransfers,mountAuthenticationFailed);
     }
     private static void DisposeMountResource(IDisposable? resource){try{resource?.Dispose();}catch{}}
-    private sealed class MountSshClient(PasswordConnectionInfo info):SshClient(info)
+    private sealed class MountSshClient(ConnectionInfo info):SshClient(info)
     {
+        private readonly IDisposable? ownedInfo = info as IDisposable;
         // 转发清理异常不能阻止关闭 SSH 会话，否则旧监听会阻塞后续重连。
         protected override void OnDisconnecting(){try{base.OnDisconnecting();}catch{}}
         protected override void Dispose(bool disposing)
         {
             try { base.Dispose(disposing); }
-            finally { if (disposing) info.Dispose(); }
+            finally { if (disposing) ownedInfo?.Dispose(); }
         }
     }
-    private SshClient NewMountConnection(ConnectionSettings? settings=null)
+    private SshClient NewMountConnection(ConnectionInfo? info=null)
     {
         if(connection==null||trustedKey==null)throw new InvalidOperationException("尚未确认服务器身份，不能建立挂载通道。");
-        return NewPinnedConnection(settings ?? connection, trustedKey, () => mountTrustFailed = true);
+        return NewPinnedConnection(info ?? sshRoute.Login(connection, loginKey), trustedKey, () => mountTrustFailed = true);
     }
 
-    private SshClient NewPinnedConnection(ConnectionSettings settings, byte[] expectedKey, Action? onTrustMismatch = null)
+    private SshClient NewPinnedConnection(ConnectionInfo info, byte[] expectedKey, Action? onTrustMismatch = null)
     {
-        var info = sshRoute.Password(settings);
         info.Timeout = TimeSpan.FromSeconds(12);
         info.RetryAttempts = 1;
         PinHostKeyAlgorithms(info);
@@ -61,6 +60,38 @@ public sealed partial class SshSession
         };
         return transport;
     }
+
+    private static void CheckLoginKeyOutsideMounts(string keyPath, List<MountMapping> mappings)
+    {
+        // Also compare actual locations: either path may contain a symlinked parent.
+        static string Resolve(FileSystemInfo entry)
+        {
+            if (entry.Exists && entry.LinkTarget != null)
+                entry = entry.ResolveLinkTarget(returnFinalTarget: true) ?? throw new IOException();
+            var parent = entry is DirectoryInfo directory ? directory.Parent : ((FileInfo)entry).Directory;
+            return parent == null ? entry.FullName : Path.Combine(Resolve(parent), entry.Name);
+        }
+
+        static bool Contains(string directory, string path)
+        {
+            if (OperatingSystem.IsMacOS()) { directory = directory.Normalize(); path = path.Normalize(); }
+            string relative = Path.GetRelativePath(directory, path);
+            return !Path.IsPathRooted(relative) && relative != ".." &&
+                !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        }
+
+        try
+        {
+            var resolvedKey = Resolve(new FileInfo(keyPath));
+            if (mappings.Any(m => Contains(m.Local, keyPath) || Contains(Resolve(new DirectoryInfo(m.Local)), resolvedKey)))
+                throw new InvalidOperationException("挂载目录包含当前 SSH 登录私钥，请选择其他目录，或将私钥移到挂载目录外并重新登录。");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            throw new InvalidOperationException("无法确认 SSH 私钥位于挂载目录外，请检查本机路径和访问权限。");
+        }
+    }
+
     public async Task<MountResult> ApplyMountsAsync(List<MountMapping> mappings,CancellationToken ct=default)
     {
         if(Server?.MountReady!=true)throw new InvalidOperationException("请先安装目录挂载组件。");
@@ -69,6 +100,7 @@ public sealed partial class SshSession
         await mountLifecycle.WaitAsync(ct);
         try
         {
+            if(connection?.PrivateKeyPath is {} keyPath)CheckLoginKeyOutsideMounts(keyPath,mappings);
             if (fileServer != null && fileForward?.IsStarted == true && mountTransport?.IsConnected == true
                 && guardedMappings.SequenceEqual(mappings))
             {
@@ -149,10 +181,10 @@ public sealed partial class SshSession
         catch(Exception error)
         {
             if(!channelValidated){var stale=mountTransport;var port=fileForward;mountTransport=null;fileForward=null;DisposeMountResource(stale);DisposeMountResource(port);}
-            mountAuthenticationFailed=error is SshAuthenticationException;
+            mountAuthenticationFailed=SshRoute.IsAuthenticationFailure(error);
             mountState=mountTrustFailed||mountAuthenticationFailed?"attention":"reconnecting";
             mountMessage=mountTrustFailed?"服务器身份已变化，请先人工核对。":
-                mountAuthenticationFailed?"SSH 登录认证失败。若已更改服务器密码，请点击「更新登录密码」。原挂载和缓存已保留，自动重试已暂停。":
+                mountAuthenticationFailed?AuthenticationRecoveryMessage+"原挂载和缓存已保留，自动重试已暂停。":
                 error is RemoteOperationException {Code:"mount_failed" or "mount_timeout" or "mount_target_invalid"}?
                     UserErrorText.Describe(error):"连接暂不可用，保留挂载和缓存并继续重试。";
         }

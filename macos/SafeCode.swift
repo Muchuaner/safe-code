@@ -508,6 +508,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         case "copy":
             NSPasteboard.general.clearContents()
             answer(id,NSPasteboard.general.setString(args["text"] as? String ?? "",forType:.string))
+        case "ssh.pickKey":
+            guard !isolated else { answer(id,error:"隔离预览不读取 SSH 私钥。"); return }
+            let picker=NSOpenPanel()
+            picker.title="选择本机 SSH 私钥"
+            picker.canChooseFiles=true
+            picker.canChooseDirectories=false
+            picker.allowsMultipleSelection=false
+            picker.showsHiddenFiles=true
+            picker.directoryURL=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh",isDirectory:true)
+            picker.beginSheetModal(for:dialogHost) { [weak self] result in
+                guard let self else { return }
+                guard result == .OK, let url=picker.url, url.isFileURL else { self.answer(id); return }
+                // Only forward the native picker's selection to the local backend.
+                self.request("ssh.pickKey",["path":url.path]) { self.answer(id,with:$0) }
+            }
         case "pickFolder":let picker=NSOpenPanel();picker.title="选择要挂载到 VPS 的本机目录";picker.canChooseFiles=false;picker.canChooseDirectories=true;picker.allowsMultipleSelection=false;picker.beginSheetModal(for:dialogHost){[weak self] result in self?.answer(id,result == .OK ? picker.url?.path ?? "":NSNull())}
         case "services.open":openServices();answer(id,true)
         case "window.gateway.open":openGateway(id,fromApiAccess:args["fromApiAccess"] as? Bool == true)

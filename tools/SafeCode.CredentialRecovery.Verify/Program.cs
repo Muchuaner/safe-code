@@ -13,6 +13,88 @@ static void Check(bool condition,string message){if(!condition)throw new Excepti
 using var session=new SshSession(directory){MountGuardInterval=TimeSpan.FromHours(1)};
 var settings=new ConnectionSettings("127.0.0.1","root","fixture-old",port);
 var second=settings with {Port=value.GetProperty("second").GetInt32()};
+await VerifyPrivateKeyLogin();
+
+async Task VerifyPrivateKeyLogin()
+{
+    string keys=Path.Combine(directory,"local identities"), state=Path.Combine(directory,"key-session");
+    var encrypted=new ConnectionSettings(settings.Host,"keyuser","",port)
+    {
+        PrivateKeyPath=Path.Combine(keys,"encrypted"), Passphrase="fixture-local-passphrase", NeedsPassphrase=true
+    };
+    var plain=encrypted with {PrivateKeyPath=Path.Combine(keys,"plain"), Passphrase=null, NeedsPassphrase=false, Port=second.Port};
+    var logs=new List<string>();
+    async Task Reject(ConnectionSettings login,string reason)
+    {
+        using var failed=new SshSession(state);
+        failed.Log+=logs.Add;
+        try { await failed.ConnectAsync(login,_=>true); throw new Exception("Invalid SSH key accepted"); }
+        catch(InvalidOperationException error) when (error.Message.Contains(reason))
+        {
+            Check(!failed.IsConnected,"rejected session kept connection");
+            logs.Add(error.ToString());
+        }
+    }
+    await Reject(encrypted with {Passphrase=null},"口令");
+    await Reject(encrypted with {Passphrase="incorrect-fixture"},"口令");
+    await Reject(encrypted with {PrivateKeyPath=Path.Combine(keys,"missing")},"私钥");
+    await Reject(plain with {PrivateKeyPath=Path.Combine(keys,"other")},"认证失败");
+    using(var untrusted=new SshSession(state))
+    {
+        try { await untrusted.ConnectAsync(encrypted,_=>false); throw new Exception("Untrusted host accepted"); }
+        catch(HostTrustRequiredException trust) { new HostTrustStore(state).Accept(trust.Key); }
+    }
+    using(var rsa=new SshSession(state))
+    {
+        var info=await rsa.ConnectAsync(plain,_=>false);
+        Check(info.Hostname=="fixture-"+plain.Port,"RSA login failed on second port");
+    }
+    using var active=new SshSession(state){MountGuardInterval=TimeSpan.FromHours(1),IpVerificationTimeout=TimeSpan.FromSeconds(5)};
+    active.Log+=logs.Add;
+    var server=await active.ConnectAsync(encrypted,_=>false);
+    Check(server.Hostname=="fixture-"+port && active.KeyPath=="","login key mixed with workspace key");
+    using var pool=new WorkspaceSessions();
+    pool.Park(active);
+    Check(ReferenceEquals(await pool.TakeAsync(encrypted with {Passphrase=null},true,default),active),"key session reuse failed");
+    server.MountReady=true;
+    try { await active.ApplyMountsAsync([new(keys,"/home/workspace/keys")]); throw new Exception("Private key directory exposed"); }
+    catch(InvalidOperationException error) when (error.Message.Contains("私钥")) { logs.Add(error.Message); }
+    string share=Directory.CreateDirectory(Path.Combine(directory,"shared")).FullName;
+    await active.ApplyMountsAsync([new(share,"/home/workspace/shared")]);
+    Check(active.KeyPath!=encrypted.PrivateKeyPath,"login key reused as workspace identity");
+    // A live, authenticated session must not reload a replaced key or retain its passphrase.
+    File.Delete(encrypted.PrivateKeyPath!);
+    ((SshClient)Field("mountTransport").GetValue(active)!).Dispose();
+    Field("mountTransport").SetValue(active,null);
+    // The fixture server may still be releasing the old forwarding port.
+    for(var attempt=0;attempt<5;attempt++)
+    {
+        await active.RecoverMountsAsync();
+        if(active.GetMountStatus().State!="reconnecting")break;
+        await Task.Delay(200);
+    }
+    Check(active.GetMountStatus().State=="connected","key mount reconnection failed: "+active.GetMountStatus().Message);
+    var originalBridge=Field("fileServer").GetValue(active);
+    var replacement=plain with {Port=port};
+    try
+    {
+        await active.ReauthenticateAsync(replacement with {PrivateKeyPath=Path.Combine(keys,"other")});
+        throw new Exception("Rejected key replaced active SSH connection");
+    }
+    catch(InvalidOperationException error) when(error.Message.Contains("认证失败")){}
+    Check(active.IsConnected && active.HasMounts,"failed rotation interrupted original connection");
+    await active.ReauthenticateAsync(replacement);
+    Check(active.GetMountStatus().State=="connected" && ReferenceEquals(originalBridge,Field("fileServer").GetValue(active)),
+          "key rotation replaced file bridge");
+    await active.UnmountAsync();
+    Check(await active.ForwardCloudCliAsync() > 0,"CloudCLI key tunnel failed");
+    await active.ApplyIpPolicyAsync(new(settings.Host,settings.Host,false,false,port));
+    Check(active.IsConnected && active.Port==port,"key IP verification failed");
+    Check(logs.All(line=>!line.Contains(keys) && !line.Contains(encrypted.Passphrase!) && !line.Contains("incorrect-fixture")),
+          "SSH private key details exposed in logs or exceptions");
+    Console.WriteLine("SSH RSA and encrypted Ed25519, trust, SFTP, pool, mount recovery, key rotation, CloudCLI, IP verification and log privacy passed");
+}
+
 using(var pool=new WorkspaceSessions())
 {
     using var firstLogin=new SshSession(directory);

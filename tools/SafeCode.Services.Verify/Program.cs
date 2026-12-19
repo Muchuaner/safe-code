@@ -82,6 +82,43 @@ try{
  }
  Assert(!JsonSerializer.Serialize(login.List()).Contains(moved.Password),"profile leak");
 
+ var keyPicker = new SshLogin();
+ var keyFile = Path.Combine(directory, "local-key-file");
+ var chosen = JsonSerializer.SerializeToElement(keyPicker.Select(keyFile));
+ var handle = chosen.GetProperty("keyId").GetString();
+ Assert(!chosen.GetRawText().Contains(directory) && chosen.GetProperty("name").GetString()=="local-key-file",
+        "picker exposed key path");
+ const string localPhrase="fixture-passphrase-only";
+ var manual = JsonSerializer.SerializeToElement(new {host=moved.Host,username=moved.Username,port=65535,keyId=handle,passphrase=localPhrase});
+ var (keyLogin, useSaved) = keyPicker.Resolve(manual,login);
+ Assert(!useSaved && keyLogin.UsesPrivateKey && keyLogin.PrivateKeyPath==keyFile && keyLogin.Password=="" &&
+        keyLogin.Passphrase==localPhrase && keyLogin.NeedsPassphrase,"manual SSH key not forwarded");
+ Assert(keyPicker.Resolve(manual,login).Settings==keyLogin,"host confirmation invalidated selection");
+ keyPicker.ClearSelection();
+ try{keyPicker.Resolve(manual,login); throw new Exception("stale key accepted");}catch(InvalidOperationException){}
+ login.Save(keyLogin);
+ var savedKey=keyLogin with{ Passphrase=null };
+ Assert(login.Load()==savedKey && login.List()[0].UsesPrivateKey && login.List()[0].NeedsPassphrase,
+        "local key reference did not survive save");
+ var protectedProfile=File.ReadAllBytes(savedPath);
+ Assert(!Encoding.UTF8.GetString(protectedProfile).Contains(keyFile) &&
+        !Encoding.UTF8.GetString(Unseal(protectedProfile)).Contains(localPhrase),"SSH key path unprotected or passphrase saved");
+ var form=JsonSerializer.SerializeToElement(SshLogin.ForLoginForm(savedKey),SafeCode.Core.JsonDefaults.Options);
+ Assert(form.GetProperty("savedProfile").GetBoolean() && form.GetProperty("usesPrivateKey").GetBoolean() &&
+        form.GetProperty("needsPassphrase").GetBoolean() && !form.TryGetProperty("password",out _),"unsafe saved key form");
+ foreach(string output in new[]{form.GetRawText(),JsonSerializer.Serialize(login.List()),JsonSerializer.Serialize(keyLogin),keyLogin.ToString()})
+    Assert(!output.Contains("local-key-file")&&!output.Contains(localPhrase),"SSH key details exposed");
+ Assert(keyPicker.Resolve(form,login)==(savedKey,true),"saved SSH key could not be selected");
+ login.Save(moved);
+ Assert(login.Find(savedKey.Host,savedKey.Username,savedKey.Port)==savedKey && login.Load()==moved,"port isolation lost");
+ login.Save(savedKey with {Host="moved-key.example"},savedKey);
+ Assert(login.Load() is {UsesPrivateKey:true,NeedsPassphrase:true,Passphrase:null} && login.Load()?.PrivateKeyPath==keyFile,
+        "IP migration lost key metadata");
+ var switched=login.Load()! with { PrivateKeyPath=null,NeedsPassphrase=false,Password="fixture-password" };
+ login.Save(switched);
+ Assert(login.Load()==switched && !login.List()[0].UsesPrivateKey,"password replacement retained key");
+ Console.WriteLine("SSH key selection, encrypted references, login form privacy, switching and IP migration passed");
+
  foreach (var unsupportedCount in new[] {
   """{"type":"error","error":{"type":"not_found_error","code":"token_count_unsupported","message":"translated"}}""",
   """{"type": "error", "error": {"type": "not_found_error", "message": "当前 CLI 桥接不支持 Token 计数。"}}""",
