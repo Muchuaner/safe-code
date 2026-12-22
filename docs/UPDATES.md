@@ -65,3 +65,7 @@ Safe Code 不再修改 CloudCLI 的网页。挂载目录后，刷新已打开的
 ## v0.6.2
 
 更新支持 Opus 5.6、Sonnet 5.6
+
+## v0.6.3
+
+修复选择 Opus (1M context) 或 Sonnet (1M context) 后「思考深度」选项消失的问题。
