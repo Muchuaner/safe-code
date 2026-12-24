@@ -149,14 +149,14 @@ internal sealed class MacHostControl : IDisposable
         if(entry==null||!entry.StartsWith("restrict,pty ssh-ed25519 ")||!entry.Contains(" safe-code-mac-"))throw new IOException("本机控制撤权记录无效，请检查授权文件。");
         if(File.Exists(auth))WriteAuth(File.ReadAllLines(auth).Where(line=>line!=entry));File.Delete(owned);
     }
-    public async Task<HostControlStatus> DisableAsync(CancellationToken ct)
+    public async Task<HostControlStatus> DisableAsync(CancellationToken ct,bool removeRemoteRegistration=true)
     {
         File.Delete(preferencePath);
-        return await SuspendAsync(ct);
+        return await SuspendAsync(ct,removeRemoteRegistration);
     }
-    public async Task<HostControlStatus> SuspendAsync(CancellationToken ct)
+    public async Task<HostControlStatus> SuspendAsync(CancellationToken ct,bool removeRemoteRegistration=true)
     {
-        RevokeLocal();if(session!=null)await session.StopHostControlAsync(ct);var result=Status;session=null;deviceActive=false;return result;
+        RevokeLocal();if(session!=null)await session.StopHostControlAsync(ct,removeRemoteRegistration);var result=Status;session=null;deviceActive=false;return result;
     }
     public void Dispose(){RevokeLocal();}
 }
