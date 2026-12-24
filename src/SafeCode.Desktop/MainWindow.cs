@@ -24,6 +24,7 @@ public sealed class MainWindow : Window
     private int maintenanceOperations;
     private readonly CancellationTokenSource lifetime = new();
     private SshSession? session;
+    private readonly SshLogin sshLogin = new();
     private readonly WorkspaceSessions backgroundSessions = new();
     private CancellationTokenSource? connecting;
     private bool connectionPending;
@@ -823,21 +824,30 @@ public sealed class MainWindow : Window
             case "gateways.resume-settings":
                 if(IsAcceptance)return null;
                 var remembered=LocalSecrets.Load();
-                return remembered!=null&&(claudeBridge?.Preference.Matches(remembered)==true||SshSession.CanResumePublicGateway(dataDirectory,remembered))?remembered:null;
+                return remembered!=null&&(claudeBridge?.Preference.Matches(remembered)==true||SshSession.CanResumePublicGateway(dataDirectory,remembered))?SshLogin.ForLoginForm(remembered):null;
             case "login.restoreAvailable": return LocalSecrets.HasSavedLogin;
-            case "login.load": case "login.restoreSaved": return LocalSecrets.Load();
+            case "login.load": case "login.restoreSaved": return SshLogin.ForLoginForm(LocalSecrets.Load());
+            case "ssh.pickKey":
+                var picker = new OpenFileDialog
+                {
+                    Title = "选择本机 SSH 私钥", CheckFileExists = true, Multiselect = false, AddToRecent = false,
+                    InitialDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh")
+                };
+                return picker.ShowDialog(this) == true ? sshLogin.Select(picker.FileName) : null;
             case "login.servers": return LocalSecrets.Login.List(backgroundSessions.IsConnected);
             case "login.note":
                 return LocalSecrets.Login.SetNote(Read("host"), Read("username"), args.GetProperty("port").GetInt32(), Read("note"));
             case "connection.info": return session==null?null:new{host=session.Host,port=session.Port,username=session.LoginUsername};
             case "connection.reauthenticate":
-                if(deploying||connectionPending||maintenanceOperations>1)throw new InvalidOperationException("请等待当前操作完成后更新登录密码。");
+                if(deploying||connectionPending||maintenanceOperations>1)throw new InvalidOperationException("请等待当前操作完成后更新登录信息。");
                 var recovering=session??throw new InvalidOperationException("请先登录服务器。");deploying=true;
                 try
                 {
                     using var recoveryTimeout=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);recoveryTimeout.CancelAfter(TimeSpan.FromSeconds(90));
-                    await Task.Run(()=>recovering.ReauthenticateAsync(Read("password"),recoveryTimeout.Token));
-                    try{LocalSecrets.Save(new(recovering.Host,recovering.LoginUsername,Read("password"),recovering.Port));}catch{QueueLog("connection","新密码已验证，但登录记忆未能保存，下次请重新填写。");}
+                    var (updatedLogin, _) = sshLogin.Resolve(args, LocalSecrets.Login, recovering);
+                    await Task.Run(()=>recovering.ReauthenticateAsync(updatedLogin,recoveryTimeout.Token));
+                    sshLogin.ClearSelection();
+                    try{LocalSecrets.Save(updatedLogin);}catch{QueueLog("connection","登录信息已验证，但登录记忆未能保存，下次请重新填写。");}
                     return new{ready=true,mount=recovering.GetMountStatus()};
                 }
                 catch(Exception error){throw new InvalidOperationException(ConnectionErrors.Describe(error),error);}
@@ -918,13 +928,7 @@ public sealed class MainWindow : Window
                         session.Dispose();
                         session=null;
                     }
-                    var loginHost = Read("host");
-                    var loginUser = Read("username");
-                    int sshPort = args.TryGetProperty("port", out var port) ? port.GetInt32() : 22;
-                    bool useSaved = args.TryGetProperty("savedProfile", out var savedProfile) && savedProfile.ValueKind == JsonValueKind.True;
-                    var settings = useSaved
-                        ? LocalSecrets.Login.Find(loginHost, loginUser, sshPort)
-                        : new ConnectionSettings(loginHost, loginUser, Read("password"), sshPort);
+                    var (settings, useSaved) = sshLogin.Resolve(args, LocalSecrets.Login);
                     var pooled = await backgroundSessions.TakeAsync(settings, useSaved, connecting.Token);
                     var currentSession = session = pooled ?? new SshSession(dataDirectory);
                     if (pooled == null)
@@ -940,6 +944,7 @@ public sealed class MainWindow : Window
                     var server = pooled?.Server ?? await Task.Run(()=>currentSession.ConnectAsync(settings,
                         host=>acceptanceFingerprint!=null&&acceptanceFingerprint==host.Fingerprint,connecting.Token),connecting.Token);
                     pendingHostTrust=null;
+                    sshLogin.ClearSelection();
                     var gatewayWarnings=new List<string>();
                     try{LocalSecrets.Save(settings);}
                     catch(Exception error) when(error is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
@@ -961,7 +966,7 @@ public sealed class MainWindow : Window
                         finally{deploying=false;}
                     }
                     connecting.Token.ThrowIfCancellationRequested();
-                    return new{ready=true,server,gatewayWarnings,reused=pooled!=null};
+                    return new{ready=true,server,gatewayWarnings,reused=pooled!=null,settings.UsesPrivateKey};
                 }catch(HostTrustRequiredException error){string token=Guid.NewGuid().ToString("N");pendingHostTrust=(token,error.Key);return new{requiresTrust=true,token,key=error.Key};}
                 catch(Exception error){
                     pendingHostTrust=null;
@@ -1049,8 +1054,10 @@ public sealed class MainWindow : Window
                 if(deploying)throw new InvalidOperationException("已有任务正在执行，请等待完成。");deploying=true;activeStep="ip_policy";
                 try
                 {
-                    var changed=await RequireSession().ApplyIpPolicyAsync(JsonSerializer.Deserialize<IpPolicySettings>(args,JsonDefaults.Options)??throw new ArgumentException("缺少 IP 设置。"),lifetime.Token);
-                    try{var saved=LocalSecrets.Load();if(saved!=null)LocalSecrets.Login.Save(saved with{Host=RequireSession().Host,Port=RequireSession().Port}, saved);}catch(Exception){QueueLog(activeStep,"服务器设置已保存；本机连接记忆未能更新，下次请填写新入口。");}
+                    var ipSession=RequireSession();
+                    var oldHost=ipSession.Host;
+                    var changed=await ipSession.ApplyIpPolicyAsync(JsonSerializer.Deserialize<IpPolicySettings>(args,JsonDefaults.Options)??throw new ArgumentException("缺少 IP 设置。"),lifetime.Token);
+                    try{LocalSecrets.Login.MoveHost(oldHost,ipSession);}catch(Exception){QueueLog(activeStep,"服务器设置已保存；本机连接记忆未能更新，下次请填写新入口。");}
                     return changed;
                 }
                 finally{deploying=false;activeStep="";}
