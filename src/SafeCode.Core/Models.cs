@@ -1,8 +1,17 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace SafeCode.Core;
 
-public sealed record ConnectionSettings(string Host, string Username, string Password, int Port = 22);
+public sealed record ConnectionSettings(string Host, string Username, string Password, int Port = 22)
+{
+    [JsonIgnore] public string? PrivateKeyPath { get; init; }
+    [JsonIgnore] public string? Passphrase { get; init; }
+    [JsonIgnore] public bool NeedsPassphrase { get; init; }
+    [JsonIgnore] public bool UsesPrivateKey => PrivateKeyPath != null;
+
+    public override string ToString() => $"{Username}@{Host}:{Port}";
+}
 public sealed record HostKeyInfo(string Host, int Port, string Fingerprint,string? PreviousFingerprint=null);
 public sealed record AccountInfo(string Username, string Password);
 public sealed record LocaleSettings(string Region, string Timezone, string Locale, string Language);

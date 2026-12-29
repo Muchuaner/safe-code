@@ -1,5 +1,4 @@
 using Renci.SshNet;
-using Renci.SshNet.Common;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -129,7 +128,7 @@ public sealed partial class SshSession
         if(mountTrustFailed||mountAuthenticationFailed)
         {
             hostState="attention";
-            hostMessage=mountTrustFailed?"服务器身份变化，已停止自动重连":"SSH 认证失败，请在主界面更新登录密码";
+            hostMessage=mountTrustFailed?"服务器身份变化，已停止自动重连":AuthenticationRecoveryMessage;
             return;
         }
         try
@@ -154,9 +153,9 @@ public sealed partial class SshSession
         {
             InvalidateHostVerification();
             CloseHostTunnel();
-            if(error is SshAuthenticationException)mountAuthenticationFailed=true;
+            if(SshRoute.IsAuthenticationFailure(error))mountAuthenticationFailed=true;
             hostState=mountTrustFailed||mountAuthenticationFailed?"attention":"reconnecting";
-            hostMessage=mountTrustFailed?"服务器身份变化，请核对后重新启用":mountAuthenticationFailed?"SSH 认证失败，请在主界面更新登录密码":"连接中断，命令暂不可用；正在重连";
+            hostMessage=mountTrustFailed?"服务器身份变化，请核对后重新启用":mountAuthenticationFailed?AuthenticationRecoveryMessage:"连接中断，命令暂不可用；正在重连";
         }
     }
     private void CloseHostTunnel(){DisposeMountResource(hostForward);hostForward=null;DisposeMountResource(hostTransport);hostTransport=null;}

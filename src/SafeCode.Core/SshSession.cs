@@ -28,6 +28,8 @@ public sealed partial class SshSession : IDisposable
     private byte[]? trustedKey;
     private string hostKeyName = "";
     private ConnectionSettings? connection;
+    private PrivateKeyFile? loginKey;
+    private const string KeyLoginRejected = "SSH 私钥认证失败，请核对用户名、所选私钥和服务器上该账户已授权的公钥。";
     private SshRoute sshRoute = SshRoute.Direct;
     public ServerInfo? Server { get; private set; }
     public string Fingerprint { get; private set; } = "";
@@ -45,22 +47,61 @@ public sealed partial class SshSession : IDisposable
         this.dataDirectory = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SafeCode");
         Directory.CreateDirectory(this.dataDirectory);
     }
+
+    private static PrivateKeyFile LoadLoginKey(string path, string? passphrase)
+    {
+        if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\") || path.StartsWith("//"))
+            throw new InvalidOperationException("请选择本机的 SSH 私钥文件。");
+
+        // Never surface file paths or parser details in messages or diagnostics.
+        byte[] contents = [];
+        try
+        {
+            using var file = File.OpenRead(path);
+            long length = file.Length;
+            if (length is <= 0 or > 1024 * 1024)
+                throw new InvalidOperationException("SSH 私钥文件为空或超过 1 MB，请重新选择。");
+            contents = new byte[length];
+            file.ReadExactly(contents);
+            using var stream = new MemoryStream(contents, writable: false);
+            try { return new PrivateKeyFile(stream, passphrase); }
+            catch (SshPassPhraseNullOrEmptyException)
+            {
+                throw new InvalidOperationException("SSH 私钥已加密，请输入私钥口令。");
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                throw new InvalidOperationException("无法解析 SSH 私钥，请核对私钥文件格式和私钥口令。");
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            throw new InvalidOperationException("无法读取本机 SSH 私钥，请检查文件位置及访问权限，或重新选择私钥。");
+        }
+        finally { CryptographicOperations.ZeroMemory(contents); }
+    }
+
     public async Task<ServerInfo> ConnectAsync(ConnectionSettings settings, Func<HostKeyInfo, bool> confirmHost, CancellationToken cancellationToken = default)
     {
         if (Uri.CheckHostName(settings.Host) == UriHostNameType.Unknown || settings.Port is < 1 or > 65535)
             throw new ArgumentException("服务器地址或端口无效。");
         if (!Regex.IsMatch(settings.Username, @"^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$")) throw new ArgumentException("用户名格式无效。");
-        connection = settings;
         HostTrustRequiredException? trustRequired = null;
         string? setupStage = null;
         try
         {
+            if (settings.UsesPrivateKey)
+            {
+                loginKey = LoadLoginKey(settings.PrivateKeyPath!, settings.Passphrase);
+                settings = settings with { Password = "", Passphrase = null };
+            }
+            connection = settings;
             var routes = await SshRoute.RankAsync(settings, cancellationToken);
             var retryTimedOutBanner = false;
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 var route = routes[Math.Min(attempt, routes.Length - 1)];
-                var info = route.Password(settings);
+                var info = route.Login(settings, loginKey);
                 info.Timeout = SshLoginTimeout;
                 info.RetryAttempts = 2;
                 var candidate = new MountSshClient(info) { KeepAliveInterval = TimeSpan.FromSeconds(20) };
@@ -154,7 +195,11 @@ public sealed partial class SshSession : IDisposable
         {
             DisposeMountResource(client);
             client = null;
+            DisposeMountResource(loginKey);
+            loginKey = null;
             if (trustRequired != null) throw trustRequired;
+            if (settings.UsesPrivateKey && SshRoute.IsAuthenticationFailure(error))
+                throw new InvalidOperationException(KeyLoginRejected);
             if (setupStage != null && !cancellationToken.IsCancellationRequested &&
                 (SshRoute.IsNetworkFailure(error) || error is OperationCanceledException))
                 throw new SshSetupConnectionException(setupStage,error);
@@ -232,20 +277,21 @@ public sealed partial class SshSession : IDisposable
         lines.Add(host + " " + hostKeyName + " " + Convert.ToBase64String(trustedKey!));
         File.WriteAllLines(KnownHostsPath, lines);
     }
-    private SftpClient MakeSftp(ConnectionSettings? settings = null)
+    private SftpClient MakeSftp(ConnectionInfo? info = null)
     {
-        settings ??= connection ?? throw new InvalidOperationException("尚未连接服务器。");
-        var sftp = new SessionSftpClient(sshRoute.Password(settings));
+        info ??= sshRoute.Login(connection ?? throw new InvalidOperationException("尚未连接服务器。"), loginKey);
+        var sftp = new SessionSftpClient(info);
         PinHostKeyAlgorithms(sftp.ConnectionInfo);
         sftp.HostKeyReceived += (_, e) => e.CanTrust = trustedKey != null && CryptographicOperations.FixedTimeEquals(trustedKey, e.HostKey);
         return sftp;
     }
-    private sealed class SessionSftpClient(PasswordConnectionInfo info) : SftpClient(info)
+    private sealed class SessionSftpClient(ConnectionInfo info) : SftpClient(info)
     {
+        private readonly IDisposable? ownedInfo = info as IDisposable;
         protected override void Dispose(bool disposing)
         {
             try { base.Dispose(disposing); }
-            finally { if (disposing) info.Dispose(); }
+            finally { if (disposing) ownedInfo?.Dispose(); }
         }
     }
 
@@ -563,6 +609,7 @@ public sealed partial class SshSession : IDisposable
         if (client?.IsConnected == true && remoteDirectory.StartsWith("/tmp/safe-code."))
         { try { using var command = client.CreateCommand("rm -rf -- " + Quote(remoteDirectory)); command.CommandTimeout=TimeSpan.FromSeconds(2);command.Execute(); } catch { } }
         DisposeMountResource(client); client = null;
+        DisposeMountResource(loginKey); loginKey = null;
         connection = null;
     }
 }

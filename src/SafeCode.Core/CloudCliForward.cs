@@ -27,7 +27,7 @@ public sealed partial class SshSession
             string origin = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
                 $"{settings.Host.ToLowerInvariant()}:{settings.Port}|{Fingerprint}|{settings.Username}")));
             tunnel = cloudCliForward ??= new CloudCliForward(Path.Combine(dataDirectory, "cloudcli-browser-ports"), origin, () =>
-                NewPinnedConnection(settings, pin));
+                NewPinnedConnection(sshRoute.Login(settings, loginKey), pin));
         }
         return tunnel.OpenAsync(ct);
     }
@@ -172,7 +172,7 @@ public sealed partial class SshSession
                     if (!await changes.WaitAsync(0, lifetime.Token).ConfigureAwait(false))
                         continue;
                     try { await EnsureForwardAsync(lifetime.Token).ConfigureAwait(false); }
-                    catch (Exception error) when (error is SshAuthenticationException or
+                    catch (Exception error) when (SshRoute.IsAuthenticationFailure(error) || error is
                         SshConnectionException { DisconnectReason: DisconnectReason.HostKeyNotVerifiable }) { return; }
                     catch (OperationCanceledException) when (!lifetime.IsCancellationRequested) { }
                     catch (Exception error) when (SshRoute.IsNetworkFailure(error) || error is IOException) { }

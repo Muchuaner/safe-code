@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 using Renci.SshNet.Messages.Transport;
+using Renci.SshNet.Security;
 
 namespace SafeCode.Core;
 
@@ -20,8 +21,21 @@ internal sealed record SshRoute(ProxyTypes Type, string? ProxyHost = null, int P
         _ => "直连 TCP",
     };
 
-    internal PasswordConnectionInfo Password(ConnectionSettings settings) =>
-        new(settings.Host, settings.Port, settings.Username, settings.Password, Type, ProxyHost, ProxyPort);
+    // SSH.NET offers ssh-rsa first for RSA files. Some servers close the
+    // connection on that first offer. Use the RSA SHA-2 signatures instead.
+    private sealed class LoginIdentity(PrivateKeyFile key) : IPrivateKeySource
+    {
+        public IReadOnlyCollection<HostAlgorithm> HostKeyAlgorithms { get; } =
+            key.HostKeyAlgorithms.Where(algorithm => algorithm.Name != "ssh-rsa").ToArray();
+    }
+
+    // Each transport needs its own SSH.NET authentication method. The session owns
+    // the selected key, including when a new transport uses a different ingress.
+    internal ConnectionInfo Login(ConnectionSettings settings, PrivateKeyFile? key) =>
+        settings.UsesPrivateKey
+            ? new PrivateKeyConnectionInfo(settings.Host, settings.Port, settings.Username, Type, ProxyHost, ProxyPort,
+                new LoginIdentity(key ?? throw new InvalidOperationException("SSH 私钥已释放，请重新登录。")))
+            : new PasswordConnectionInfo(settings.Host, settings.Port, settings.Username, settings.Password, Type, ProxyHost, ProxyPort);
 
     internal ConnectionInfo Connection(string host, int port, string user, AuthenticationMethod method) =>
         new(host, port, user, Type, ProxyHost, ProxyPort, string.Empty, string.Empty, method);
@@ -122,7 +136,11 @@ internal sealed record SshRoute(ProxyTypes Type, string? ProxyHost = null, int P
         return samples;
     }
 
+    // Some servers disconnect instead of returning SSH_MSG_USERAUTH_FAILURE.
+    internal static bool IsAuthenticationFailure(Exception error) => error is SshAuthenticationException
+        or SshConnectionException { DisconnectReason: DisconnectReason.NoMoreAuthenticationMethodsAvailable };
+
     internal static bool IsNetworkFailure(Exception error) => error is SocketException or TimeoutException
         or SshOperationTimeoutException or ProxyException
-        or SshConnectionException { DisconnectReason: not DisconnectReason.HostKeyNotVerifiable };
+        or SshConnectionException { DisconnectReason: not (DisconnectReason.HostKeyNotVerifiable or DisconnectReason.NoMoreAuthenticationMethodsAvailable) };
 }

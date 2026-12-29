@@ -13,6 +13,7 @@
   <ItemGroup><Content Include="../../assets/server-login-tutorial.png" Link="Web/assets/server-login-tutorial.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
   <ItemGroup><Content Include="../../assets/claude-client.png;../../assets/codex-client.webp" Link="Web/assets/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
   <ItemGroup><ProjectReference Include="../SafeCode.Core/SafeCode.Core.csproj" /></ItemGroup>
+  <ItemGroup><Compile Include="../Shared/SshLogin.cs" Link="SshLogin.cs" /></ItemGroup>
   <ItemGroup><Content Include="service-endpoints.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
   <ItemGroup><Content Include="../../assets/icons/safe-code-shortcut.ico" Link="Icons/safe-code-shortcut.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
   <ItemGroup><EmbeddedResource Include="PowerShell/*.ps1" /></ItemGroup>

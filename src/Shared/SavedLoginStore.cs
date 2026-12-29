@@ -11,20 +11,26 @@ internal sealed class SavedLoginStore(string path, Func<byte[], byte[]> protect,
     internal bool Exists => File.Exists(path) || File.Exists(backup);
 
     // The top-level fields retain the single-login format for older clients.
-    private sealed record Entry(string Host, string Username, string Password, int Port = 22, string Note = "")
+    private sealed record Entry(string Host, string Username, string Password, int Port = 22, string Note = "",
+                                string? PrivateKeyPath = null, bool NeedsPassphrase = false)
     {
-        internal ConnectionSettings Settings() => new(Host, Username, Password, Port);
+        internal ConnectionSettings Settings() => new(Host, Username, Password, Port)
+        {
+            PrivateKeyPath = PrivateKeyPath, NeedsPassphrase = NeedsPassphrase
+        };
     }
     private sealed record Document(string Host, string Username, string Password, int Port = 22,
-                                   Entry[]? Profiles = null, string Note = "");
+                                   Entry[]? Profiles = null, string Note = "",
+                                   string? PrivateKeyPath = null, bool NeedsPassphrase = false);
     private static readonly object Sync = new();
 
     internal ConnectionSettings? Load() => ReadProfiles().FirstOrDefault()?.Settings();
 
-    internal sealed record ServerProfile(string Host, string Username, int Port, string Note, bool Connected);
+    internal sealed record ServerProfile(string Host, string Username, int Port, string Note, bool Connected,
+                                         bool UsesPrivateKey, bool NeedsPassphrase);
     internal ServerProfile[] List(Func<string, string, int, bool>? connected = null) =>
         ReadProfiles().Select(s => new ServerProfile(s.Host, s.Username, s.Port, s.Note,
-            connected?.Invoke(s.Host, s.Username, s.Port) == true)).ToArray();
+            connected?.Invoke(s.Host, s.Username, s.Port) == true, s.PrivateKeyPath != null, s.NeedsPassphrase)).ToArray();
 
     internal string SetNote(string host, string username, int port, string note)
     {
@@ -45,6 +51,16 @@ internal sealed class SavedLoginStore(string path, Func<byte[], byte[]> protect,
     internal ConnectionSettings Find(string host, string username, int port) =>
         ReadProfiles().FirstOrDefault(s => Matches(s, host, username, port))?.Settings()
         ?? throw new InvalidOperationException("这条服务器记录已不可用，请重新填写登录信息。");
+
+    internal void MoveHost(string oldHost, SshSession session)
+    {
+        // The last saved login may belong to another server if saving this one failed.
+        lock (Sync)
+        {
+            var original = Find(oldHost, session.LoginUsername, session.Port);
+            Save(original with { Host = session.Host }, original);
+        }
+    }
 
     private static bool Matches(Entry item, string host, string username, int port) =>
         string.Equals(item.Host, host, StringComparison.OrdinalIgnoreCase) &&
@@ -83,13 +99,16 @@ internal sealed class SavedLoginStore(string path, Func<byte[], byte[]> protect,
                 (previousAddress == null || !Matches(s, previousAddress.Host, previousAddress.Username, previousAddress.Port))).ToArray();
             var source = previousAddress ?? settings;
             var note = old.FirstOrDefault(s => Matches(s, source.Host, source.Username, source.Port))?.Note ?? "";
-            Persist(new(settings.Host, settings.Username, settings.Password, settings.Port, note), others);
+            // Only the reference belongs in the encrypted profile. Never copy a key or save its passphrase.
+            Persist(new(settings.Host, settings.Username, settings.UsesPrivateKey ? "" : settings.Password,
+                settings.Port, note, settings.PrivateKeyPath, settings.UsesPrivateKey && settings.NeedsPassphrase), others);
         }
     }
 
     private void Persist(Entry current, Entry[] others)
     {
-        var document = new Document(current.Host, current.Username, current.Password, current.Port, others, current.Note);
+        var document = new Document(current.Host, current.Username, current.Password, current.Port, others, current.Note,
+                                    current.PrivateKeyPath, current.NeedsPassphrase);
         byte[] plain = JsonSerializer.SerializeToUtf8Bytes(document, JsonDefaults.Options);
         try
         {
@@ -126,10 +145,12 @@ internal sealed class SavedLoginStore(string path, Func<byte[], byte[]> protect,
         {
             var document = JsonSerializer.Deserialize<Document>(plain, JsonDefaults.Options)
                 ?? throw new JsonException("已保存的登录信息不完整。");
-            Entry[] profiles = [new(document.Host, document.Username, document.Password, document.Port, document.Note),
+            Entry[] profiles = [new(document.Host, document.Username, document.Password, document.Port, document.Note,
+                                    document.PrivateKeyPath, document.NeedsPassphrase),
                                 .. document.Profiles ?? []];
             if (profiles.Any(s => s == null || string.IsNullOrWhiteSpace(s.Host) ||
-                string.IsNullOrWhiteSpace(s.Username) || s.Password == null || s.Port is < 1 or > 65535))
+                string.IsNullOrWhiteSpace(s.Username) || s.Password == null || s.Port is < 1 or > 65535 ||
+                (s.PrivateKeyPath != null && (!Path.IsPathFullyQualified(s.PrivateKeyPath) || s.Password.Length != 0))))
                 throw new JsonException("已保存的登录信息不完整。");
             return profiles;
         }

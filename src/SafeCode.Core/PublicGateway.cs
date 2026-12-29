@@ -357,10 +357,10 @@ public sealed partial class SshSession
             if (remember) RememberPublicGateway(result);
             return result;
         }
-        catch (SshAuthenticationException) when (!mountTrustFailed)
+        catch (Exception error) when (!mountTrustFailed && SshRoute.IsAuthenticationFailure(error))
         {
             gatewayAuthenticationFailed = true;
-            throw new InvalidOperationException("SSH 认证失败，请在主窗口更新登录密码。");
+            throw new InvalidOperationException(AuthenticationRecoveryMessage);
         }
         finally { gatewayControl.Release(); }
     }
@@ -370,7 +370,7 @@ public sealed partial class SshSession
         if (mountTrustFailed)
             throw new InvalidOperationException("服务器身份已变化，请返回登录并核对服务器指纹。");
         if (gatewayAuthenticationFailed)
-            throw new InvalidOperationException("SSH 认证失败，请在主窗口更新登录密码。");
+            throw new InvalidOperationException(AuthenticationRecoveryMessage);
         if (IsConnected && lastGatewayCheck != 0 && Stopwatch.GetElapsedTime(lastGatewayCheck) < TimeSpan.FromSeconds(12))
             return;
         try
@@ -378,10 +378,10 @@ public sealed partial class SshSession
             await EnsureMountControlAsync(ct);
             lastGatewayCheck = Stopwatch.GetTimestamp();
         }
-        catch (SshAuthenticationException) when (!mountTrustFailed)
+        catch (Exception error) when (!mountTrustFailed && SshRoute.IsAuthenticationFailure(error))
         {
             gatewayAuthenticationFailed = true;
-            throw new InvalidOperationException("SSH 认证失败，请在主窗口更新登录密码。");
+            throw new InvalidOperationException(AuthenticationRecoveryMessage);
         }
         catch (Exception) when (mountTrustFailed)
         {
