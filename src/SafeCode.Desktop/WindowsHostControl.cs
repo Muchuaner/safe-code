@@ -105,12 +105,12 @@ internal sealed class WindowsHostControl : IDisposable
         heartbeat?.Cancel();heartbeat?.Dispose();heartbeat=null;
         try{string path=Path.Combine(HostBridgeInstaller.Root,"lease");if(File.Exists(path)&&File.ReadAllText(path).Trim()==nonce)File.Delete(path);}catch{}
     }
-    public async Task<HostControlStatus> DisableAsync(CancellationToken ct=default)
+    public async Task<HostControlStatus> DisableAsync(CancellationToken ct=default,bool removeRemoteRegistration=true)
     {
         await gate.WaitAsync(ct);
         try
         {
-            StopLease();if(session!=null)await session.StopHostControlAsync(ct);
+            StopLease();if(session!=null)await session.StopHostControlAsync(ct,removeRemoteRegistration);
             for(int i=0;i<40;i++)
             {
                 string stopped=Path.Combine(HostBridgeInstaller.Root,"stopped.txt");

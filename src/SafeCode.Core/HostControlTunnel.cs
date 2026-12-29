@@ -160,13 +160,13 @@ public sealed partial class SshSession
         }
     }
     private void CloseHostTunnel(){DisposeMountResource(hostForward);hostForward=null;DisposeMountResource(hostTransport);hostTransport=null;}
-    public async Task StopHostControlAsync(CancellationToken ct=default)
+    public async Task StopHostControlAsync(CancellationToken ct=default,bool removeRemoteRegistration=true)
     {
         hostLifetime?.Cancel();await hostGate.WaitAsync(ct);
         try
         {
             CloseHostTunnel();hostLifetime?.Dispose();hostLifetime=null;hostState="disabled";hostCommand="";hostMessage="本机控制已停用";
-            if(hostClientId.Length>0&&IsConnected){try{using var cleanup=CancellationTokenSource.CreateLinkedTokenSource(ct);cleanup.CancelAfter(TimeSpan.FromSeconds(12));await RequestAsync<JsonElement>("host_bridge",new{clientId=hostClientId,action="remove"},cleanup.Token);}catch{Log?.Invoke("本机控制通道已关闭，服务器专用配置待下次连接清理。");}}
+            if(removeRemoteRegistration&&hostClientId.Length>0&&IsConnected){try{using var cleanup=CancellationTokenSource.CreateLinkedTokenSource(ct);cleanup.CancelAfter(TimeSpan.FromSeconds(12));await RequestAsync<JsonElement>("host_bridge",new{clientId=hostClientId,action="remove"},cleanup.Token);}catch{Log?.Invoke("本机控制通道已关闭，服务器专用配置待下次连接清理。");}}
         }
         finally{hostGate.Release();}
     }
