@@ -497,7 +497,7 @@ class CloudCLIStreamTests(unittest.TestCase):
             with self.subTest(streaming=stream is not None):
                 progress = gateway.CloudCliProgress(stream, None)
                 progress.account_footer = Mock(return_value=(
-                    'Key 余额 $98.8871', '账户额度 · 5 h 98% · 7 d 100%'))
+                    'Key 余额仅剩 $0.8871', '5 h 额度仅剩 8%'))
                 progress.notice('正在执行工具操作')
                 progress.feed({'kind':'tool_use','toolName':'Read','toolId':'fixture'})
                 progress.feed({'kind':'tool_result','toolId':'fixture','isError':True,'content':'示例失败'})
@@ -507,8 +507,8 @@ class CloudCLIStreamTests(unittest.TestCase):
                 usage = {'input_tokens': 100}
                 parts = progress.finish(usage)
                 progress.account_footer.assert_called_once_with(None, usage, None)
-                footers = ('\n\n> **SafeCode** · Key 余额 $98.8871\n\n'
-                           '> **SafeCode** · 账户额度 · 5 h 98% · 7 d 100%\n\n')
+                footers = ('\n\n> **SafeCode** · Key 余额仅剩 $0.8871\n\n'
+                           '> **SafeCode** · 5 h 额度仅剩 8%\n\n')
                 self.assertEqual(parts[-1]['type'], 'text')
                 self.assertTrue(parts[-1]['text'].endswith('测试回答。'+footers))
                 self.assertIn('`Read` 失败', parts[-1]['text'])
@@ -517,6 +517,19 @@ class CloudCLIStreamTests(unittest.TestCase):
                 self.assertTrue(all('Key 余额' not in item.get('thinking', '') for item in parts))
                 if stream is not None:
                     stream.text.assert_called_with(footers)
+
+    def test_quiet_footer_adds_nothing_after_the_answer(self):
+        from unittest.mock import Mock
+
+        for stream in (Mock(), None):
+            with self.subTest(streaming=stream is not None):
+                progress = gateway.CloudCliProgress(stream, None)
+                progress.account_footer = Mock(return_value=())
+                progress.feed({'kind':'text','role':'assistant','content':'测试回答。'})
+                parts = progress.finish({'input_tokens': 100})
+                progress.account_footer.assert_called_once()
+                self.assertTrue(parts[-1]['text'].endswith('测试回答。'))
+                self.assertNotIn('SafeCode', shown(parts))
 
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
@@ -3607,8 +3620,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertIn(b'event: message_stop', events)
         text = shown(json.loads(line[6:]).get('delta', {})
                      for line in events.splitlines() if line.startswith(b'data: '))
-        self.assertEqual(text.count('Key 余额 不限额'), 1)
-        self.assertEqual(text.count('账户额度 · 暂无记录'), 1)
+        self.assertNotIn('Key 余额', text)
+        self.assertNotIn('额度', text)
         self.assertEqual(len(self.cloud.requests), 1)
 
     def test_public_gateway_reviews_only_the_latest_user_prompt_before_dispatch(self):

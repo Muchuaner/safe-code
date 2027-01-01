@@ -45,6 +45,8 @@ PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
 GATEWAY_REVISION = 125
 REPLY_SUBSCRIPTION_WAIT = 1.5
+FOOTER_QUOTA_ALERT_PERCENT = 10
+FOOTER_BALANCE_ALERT_NANOS = 1_000_000_000
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -1127,36 +1129,33 @@ class PublicServer(ThreadingHTTPServer):
             sample = self.subscription_after_reply()
         # The response is saved for replay before the handler posts the charge.
         # Subtract only the part of this turn that the live meter has not billed.
-        amount = '暂不可用'
+        # The reply only mentions the account when something is running low; the
+        # full balance and quota stay visible in the client's status menu.
+        alerts = []
         try:
             with meter.lock if meter is not None else nullcontext():
                 balance = self.registry.balance(digest)
-                if balance is not None:
-                    remaining = balance['remaining_nanos']
-                    if remaining is None:
-                        amount = '不限额'
-                    else:
-                        unpaid = unmetered_usage(usage, meter.covered_usage()) if meter is not None else usage
-                        cost, _ = usage_price(model, unpaid)
-                        nanos = max(0, remaining - cost)
+                remaining = balance['remaining_nanos'] if balance is not None else None
+                if remaining is not None:
+                    unpaid = unmetered_usage(usage, meter.covered_usage()) if meter is not None else usage
+                    cost, _ = usage_price(model, unpaid)
+                    nanos = max(0, remaining - cost)
+                    if nanos < FOOTER_BALANCE_ALERT_NANOS:
                         amount = '< $0.0001' if 0 < nanos < 100_000 else f'${nanos / 1_000_000_000:.4f}'
+                        alerts.append(f'Key 余额仅剩 {amount}')
         except sqlite3.Error:
             pass
 
         windows = sample.get('windows', {})
-        values = []
         for key, label in (('five_hour', '5 h'), ('seven_day', '7 d')):
-            if codex_model(model) and key not in windows:
-                continue
             window = windows.get(key, {})
             used = window.get('used')
             reset = window.get('resets_at')
             if type(used) in (int, float) and 0 <= used <= 100 and (not reset or reset > time.time()):
-                values.append(f'{label} {int(100 - used + 0.5)}%')
-            else:
-                values.append(f'{label} 暂无记录')
-        quota = ' · '.join(values) if windows else '暂无记录'
-        return (f'Key 余额 {amount}', f'账户额度 · {quota}')
+                left = int(100 - used + 0.5)
+                if left < FOOTER_QUOTA_ALERT_PERCENT:
+                    alerts.append(f'{label} 额度仅剩 {left}%')
+        return (' · '.join(alerts),) if alerts else ()
 
     def manage_bound_gateway(self, request, operation):
         target = request.get('gateway_target')
